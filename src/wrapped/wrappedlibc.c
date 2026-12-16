@@ -5753,8 +5753,59 @@ void startTimedExit()
     pthread_create(&exit_thread, NULL, timed_exit_thread, NULL);
 }
 
+/* Exit policy state shared with the embedded weft engine (libweft/weft_engine.c).
+ * -1 = legacy box64/libbox64 behavior (endBox64 + exit); 0 = WEFT_EXIT_LINUX,
+ * 1 = WEFT_EXIT_PARK, 2 = WEFT_EXIT_RETURN_ERROR. */
+static int weft_box64_exit_policy = -1;
+int weft_box64_get_exit_policy(void)
+{
+    return __atomic_load_n(&weft_box64_exit_policy, __ATOMIC_ACQUIRE);
+}
+void weft_box64_set_exit_policy(int policy)
+{
+    __atomic_store_n(&weft_box64_exit_policy, policy, __ATOMIC_RELEASE);
+}
+extern void weft_internal_note_exit_error(int code) __attribute__((weak));
+static __thread int weft_exit_cleanup_in_progress = 0;
+
 EXPORT void my_exit(x64emu_t* emu, int code)
 {
+    int policy = weft_box64_get_exit_policy();
+    if (policy >= 0) {
+        if (emu->flags.quitonexit) {
+            emu->quit = 1;
+            R_EAX = code;
+            emu->flags.quitonexit = 2;
+            return;
+        }
+        if (policy == 1) {
+            /* WEFT_EXIT_PARK: suspend this calling thread without cleanup or
+             * global teardown so the host can inspect/terminate it. */
+            for (;;)
+                usleep(1000000);
+        }
+        if (policy == 2) {
+            /* WEFT_EXIT_RETURN_ERROR: record diagnostic and return to caller. */
+            if (weft_internal_note_exit_error)
+                weft_internal_note_exit_error(code);
+            return;
+        }
+        /* WEFT_EXIT_LINUX (0): run guest atexit/__cxa_atexit cleanup on this
+         * thread, then terminate via host libc exit() (stdio flush + host
+         * atexit + exit_group) without endBox64()/global teardown. */
+        if (weft_exit_cleanup_in_progress) {
+            /* Re-entrant exit from an atexit callback: do not run the
+             * cleanup list again; mirror libc exit() from a handler. */
+            exit(code);
+        }
+        weft_exit_cleanup_in_progress = 1;
+        emu->quit = 1;
+        box64_exit_code = code;
+        CallAllCleanup(emu);
+        exit(code);
+    }
+
+    /* Legacy box64 / libbox64 path (policy == -1). */
     if(emu->flags.quitonexit) {
         emu->quit = 1;
         R_EAX = code;
@@ -5770,6 +5821,17 @@ EXPORT void my_exit(x64emu_t* emu, int code)
 
 EXPORT void my__exit(x64emu_t* emu, int code)
 {
+    int policy = weft_box64_get_exit_policy();
+    if (policy >= 0) {
+        if (emu->flags.quitonexit) {
+            emu->quit = 1;
+            R_EAX = code;
+            emu->flags.quitonexit = 2;
+            return;
+        }
+        /* Linux _exit semantics: no guest cleanup, no endBox64/global teardown. */
+        _exit(code);
+    }
     GdbJITCleanupFiles();
     if(emu->flags.quitonexit || emu->quit) {
         _exit(code);

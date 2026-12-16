@@ -80,6 +80,12 @@ void dl_set_error(const char* msg)
     dl->is_error = 1;
 }
 
+int dl_has_error(void)
+{
+    dlprivate_t *dl = my_context ? my_context->dlprivate : NULL;
+    return dl ? dl->is_error : 0;
+}
+
 #define SET_ERROR(M, ...) do { snprintf(dl->last_msg, ERROR_LEN, M, __VA_ARGS__); dl->is_error=1; } while(0)
 
 static void* dl_set_handle(dlprivate_t* dl, size_t idx)
@@ -261,7 +267,8 @@ static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
         tmp->names[0] = rfilename;
         if(AddNeededLib(NULL, is_local, bindnow, deepbind, tmp, NULL, my_context, emu)) {
             printf_dlsym(strchr(rfilename,'/')?LOG_DEBUG:LOG_INFO, "Warning: Cannot dlopen(\"%s\"/%p, %X)\n", rfilename, filename, flag);
-            SET_ERROR("Cannot dlopen(\"%s\"/%p, %X)\n", rfilename, filename, flag);
+            if(!dl->is_error)
+                SET_ERROR("Cannot dlopen(\"%s\"/%p, %X)\n", rfilename, filename, flag);
             RemoveNeededLib(NULL, is_local, tmp, my_context, emu);
             if(my_context->deferredInitList)
                 box_free(my_context->deferredInitList);

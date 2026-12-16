@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <string.h>
+#include <pthread.h>
 
 #include "cleanup.h"
 #include "elfs/elfloader_private.h"
@@ -14,10 +15,13 @@ typedef struct cleanup_s {
     void*       a;
 } cleanup_t;
 
+static pthread_mutex_t cleanup_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 void AddCleanup(x64emu_t *emu, void *p)
 {
     (void)emu;
 
+    pthread_mutex_lock(&cleanup_mutex);
     if(my_context->clean_sz == my_context->clean_cap) {
         my_context->clean_cap += 32;
         my_context->cleanups = (cleanup_t*)box_realloc(my_context->cleanups, sizeof(cleanup_t)*my_context->clean_cap);
@@ -25,6 +29,7 @@ void AddCleanup(x64emu_t *emu, void *p)
     my_context->cleanups[my_context->clean_sz].arg = 0;
     my_context->cleanups[my_context->clean_sz].a = NULL;
     my_context->cleanups[my_context->clean_sz++].f = p;
+    pthread_mutex_unlock(&cleanup_mutex);
 }
 
 void AddCleanup1Arg(x64emu_t *emu, void *p, void* a, elfheader_t* h)
@@ -34,7 +39,8 @@ void AddCleanup1Arg(x64emu_t *emu, void *p, void* a, elfheader_t* h)
         h = my_context->elfs ? my_context->elfs[0] : NULL;
 
     if (!h) {
-        // no main executable (libbox64 mode): use the context-wide cleanup list
+        // no main executable (libbox64/weft mode): use the context-wide cleanup list
+        pthread_mutex_lock(&cleanup_mutex);
         if (my_context->clean_sz == my_context->clean_cap) {
             my_context->clean_cap += 32;
             my_context->cleanups = (cleanup_t*)box_realloc(my_context->cleanups, sizeof(cleanup_t) * my_context->clean_cap);
@@ -42,6 +48,7 @@ void AddCleanup1Arg(x64emu_t *emu, void *p, void* a, elfheader_t* h)
         my_context->cleanups[my_context->clean_sz].arg = 1;
         my_context->cleanups[my_context->clean_sz].a = a;
         my_context->cleanups[my_context->clean_sz++].f = p;
+        pthread_mutex_unlock(&cleanup_mutex);
         return;
     }
 
@@ -112,16 +119,26 @@ void CallCleanup(x64emu_t *emu, elfheader_t* h)
 
 void CallAllCleanup(x64emu_t *emu)
 {
+    if (!my_context || !emu)
+        return;
     printf_log(LOG_DEBUG, "Calling atexit registered functions\n");
-    for(int i=my_context->clean_sz-1; i>=0; --i) {
-        printf_log(LOG_DEBUG, "Call cleanup #%d\n", i);
-        --my_context->clean_sz;
-        RunFunctionWithEmu(emu, 0, (uintptr_t)(my_context->cleanups[i].f), my_context->cleanups[i].arg, my_context->cleanups[i].a );
+    for (;;) {
+        cleanup_t cleanup;
+        pthread_mutex_lock(&cleanup_mutex);
+        if (my_context->clean_sz > 0) {
+            cleanup = my_context->cleanups[--my_context->clean_sz];
+            pthread_mutex_unlock(&cleanup_mutex);
+            printf_log(LOG_DEBUG, "Call cleanup #%d\n", my_context->clean_sz);
+            RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
+            continue;
+        }
+        box_free(my_context->cleanups);
+        my_context->cleanups = NULL;
+        my_context->clean_sz = 0;
+        my_context->clean_cap = 0;
+        pthread_mutex_unlock(&cleanup_mutex);
+        break;
     }
-    box_free(my_context->cleanups);
-    my_context->cleanups = NULL;
-    my_context->clean_sz = 0;
-    my_context->clean_cap = 0;
 }
 
 void CallQuickCleanup(x64emu_t *emu, int status)

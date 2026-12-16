@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <pthread.h>
 #include <assert.h>
@@ -18,6 +19,125 @@
 #endif
 
 #include "bridge.h"
+#include "alternate.h"
+
+static int isLocal(elfheader_t* self, library_t* l);
+
+typedef int (*weft_box64_symbol_resolver_fn_t)(
+    void* user, const char* name, const char* requester, int kind,
+    uintptr_t* addr, uintptr_t* end, size_t* size, char* errbuf, size_t errlen);
+extern void dl_set_error(const char* msg);
+
+static const char* weft_symbol_requester_name(elfheader_t* self)
+{
+    if(!self || self==(elfheader_t*)1)
+        return NULL;
+    return ElfName(self);
+}
+
+/* Task 4.6: search already-loaded guest libraries (preload, main ELF and
+ * emulated libs up to self, plus self itself) before consulting the resolver
+ * hook. Wrapped native libraries are intentionally not searched here so the
+ * resolver has priority over wrapped/emulated fallback per design D4. */
+static int weft_symbol_pre_search(lib_t* maplib, const char* name,
+                                  uintptr_t* start, uintptr_t* end,
+                                  elfheader_t* self, int* version,
+                                  const char** vername, int* veropt,
+                                  void** elfsym)
+{
+    int weak = 0;
+    size_t size = 0;
+    void* sym;
+    if(my_context && my_context->preload) {
+        for(int i=0; i<my_context->preload->size; ++i) {
+            library_t* lib = my_context->preload->libs[i];
+            if(!lib)
+                continue;
+            if(GetLibGlobalSymbolStartEnd(lib, name, start, end, size, &weak, version, vername, isLocal(self, lib), veropt, elfsym))
+                return 1;
+            if(GetLibWeakSymbolStartEnd(lib, name, start, end, size, &weak, version, vername, isLocal(self, lib), veropt, elfsym))
+                return 1;
+        }
+    }
+    if(maplib==my_context->maplib && my_context->elfs[0] && self!=my_context->elfs[0]) {
+        if((sym = ElfGetGlobalSymbolStartEnd(my_context->elfs[0], start, end, name, version, vername, (my_context->elfs[0]==self || !self)?1:0, veropt))) {
+            if(elfsym) *elfsym = sym;
+            return 1;
+        }
+        if((sym = ElfGetWeakSymbolStartEnd(my_context->elfs[0], start, end, name, version, vername, (my_context->elfs[0]==self || !self)?1:0, veropt))) {
+            if(elfsym) *elfsym = sym;
+            return 1;
+        }
+    }
+    int self_idx = -1;
+    if(maplib && self && self!=(elfheader_t*)1) {
+        for(int i=0; i<maplib->libsz; ++i) {
+            if(maplib->libraries[i] && GetElf(maplib->libraries[i])==self) {
+                self_idx = i;
+                break;
+            }
+        }
+    }
+    if(maplib) {
+        for(int i=0; i<maplib->libsz; ++i) {
+            library_t* lib = maplib->libraries[i];
+            if(!lib || !GetElf(lib)) // only emulated guest libraries here
+                continue;
+            if(self_idx>=0 && i>self_idx)
+                continue;
+            if(GetLibGlobalSymbolStartEnd(lib, name, start, end, size, &weak, version, vername, isLocal(self, lib), veropt, elfsym))
+                return 1;
+            if(GetLibWeakSymbolStartEnd(lib, name, start, end, size, &weak, version, vername, isLocal(self, lib), veropt, elfsym))
+                return 1;
+        }
+    }
+    if(self && self!=(elfheader_t*)1 && self_idx<0) {
+        if((sym = ElfGetGlobalSymbolStartEnd(self, start, end, name, version, vername, 1, veropt))) {
+            if(elfsym) *elfsym = sym;
+            return 1;
+        }
+        if((sym = ElfGetWeakSymbolStartEnd(self, start, end, name, version, vername, 1, veropt))) {
+            if(elfsym) *elfsym = sym;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Returns 0 = not found/decline, 1 = found, -1 = hard error (dl error set). */
+static int weft_symbol_resolver_lookup(const char* name, elfheader_t* self,
+                                       int kind, uintptr_t* start,
+                                       uintptr_t* end, size_t* size_out)
+{
+    if(!my_context || !my_context->weft_symbol_resolver || !name || !name[0])
+        return 0;
+    char errbuf[512] = {0};
+    uintptr_t addr = 0, rend = 0;
+    size_t sz = 0;
+    weft_box64_symbol_resolver_fn_t fn = (weft_box64_symbol_resolver_fn_t)my_context->weft_symbol_resolver;
+    int rc = fn(my_context->weft_symbol_resolver_user, name, weft_symbol_requester_name(self), kind,
+                &addr, &rend, &sz, errbuf, sizeof(errbuf));
+    if(rc==0 && addr) {
+        uintptr_t resolved = addr;
+        if(kind!=WEFT_SYM_KIND_DATA)
+            resolved = (uintptr_t)getAlternate((void*)addr);
+        *start = resolved;
+        if(end) *end = resolved + (rend>addr ? (rend-addr) : (sz?sz:1));
+        if(size_out) *size_out = sz ? sz : (rend>addr ? rend-addr : 1);
+        return 1;
+    }
+    if(rc==-3 || (rc==0 && !addr)) // WEFT_ERR_NOT_FOUND / decline
+        return 0;
+    if(!errbuf[0])
+        snprintf(errbuf, sizeof(errbuf), "resolver error rc=%d", rc);
+    {
+        char msg[768];
+        const char* req = weft_symbol_requester_name(self);
+        snprintf(msg, sizeof(msg), "Symbol %s in %s: %s", name, req?req:"(unknown)", errbuf);
+        dl_set_error(msg);
+    }
+    return -1;
+}
 
 static pthread_mutex_t  lib_loader_mutex;
 static pthread_once_t   lib_loader_mutex_once = PTHREAD_ONCE_INIT;
@@ -624,9 +744,23 @@ static int GetGlobalSymbolStartEnd_internal(lib_t *maplib, const char* name, uin
 void** my_GetGTKDisplay();
 void** my_GetGthreadsGotInitialized();
 #endif
-int GetGlobalSymbolStartEnd(lib_t *maplib, const char* name, uintptr_t* start, uintptr_t* end, elfheader_t* self, int version, const char* vername, int veropt, void** elfsym)
+int GetGlobalSymbolStartEndKind(lib_t *maplib, const char* name, uintptr_t* start, uintptr_t* end, elfheader_t* self, int version, const char* vername, int veropt, void** elfsym, int kind)
 {
-    if(GetGlobalSymbolStartEnd_internal(maplib, name, start, end, self, &version, &vername, &veropt, elfsym)) {
+    int found = 0;
+    if(weft_symbol_pre_search(maplib, name, start, end, self, &version, &vername, &veropt, elfsym)) {
+        found = 1;
+    } else {
+        int rr = weft_symbol_resolver_lookup(name, self, kind, start, end, NULL);
+        if(rr<0)
+            return 0;
+        if(rr>0) {
+            if(elfsym) *elfsym = NULL;
+            found = 1;
+        } else if(GetGlobalSymbolStartEnd_internal(maplib, name, start, end, self, &version, &vername, &veropt, elfsym)) {
+            found = 1;
+        }
+    }
+    if(found) {
         if(start && end && *end==*start) {  // object is of 0 sized, try to see an "_END" object of null size
             uintptr_t start2, end2;
             char* buff = (char*)box_malloc(strlen(name) + strlen("_END") + 1);
@@ -657,6 +791,11 @@ int GetGlobalSymbolStartEnd(lib_t *maplib, const char* name, uintptr_t* start, u
     #endif
     // not found...
     return 0;
+}
+
+int GetGlobalSymbolStartEnd(lib_t *maplib, const char* name, uintptr_t* start, uintptr_t* end, elfheader_t* self, int version, const char* vername, int veropt, void** elfsym)
+{
+    return GetGlobalSymbolStartEndKind(maplib, name, start, end, self, version, vername, veropt, elfsym, WEFT_SYM_KIND_UNKNOWN);
 }
 
 static int GetGlobalWeakSymbolStartEnd_internal(lib_t *maplib, const char* name, uintptr_t* start, uintptr_t* end, elfheader_t* self, int* version, const char** vername, int* veropt, void** elfsym)
@@ -691,9 +830,23 @@ static int GetGlobalWeakSymbolStartEnd_internal(lib_t *maplib, const char* name,
     return 0;
 }
 
-int GetGlobalWeakSymbolStartEnd(lib_t *maplib, const char* name, uintptr_t* start, uintptr_t* end, elfheader_t* self, int version, const char* vername, int veropt, void** elfsym)
+int GetGlobalWeakSymbolStartEndKind(lib_t *maplib, const char* name, uintptr_t* start, uintptr_t* end, elfheader_t* self, int version, const char* vername, int veropt, void** elfsym, int kind)
 {
-    if(GetGlobalWeakSymbolStartEnd_internal(maplib, name, start, end, self, &version, &vername, &veropt, elfsym)) {
+    int found = 0;
+    if(weft_symbol_pre_search(maplib, name, start, end, self, &version, &vername, &veropt, elfsym)) {
+        found = 1;
+    } else {
+        int rr = weft_symbol_resolver_lookup(name, self, kind, start, end, NULL);
+        if(rr<0)
+            return 0;
+        if(rr>0) {
+            if(elfsym) *elfsym = NULL;
+            found = 1;
+        } else if(GetGlobalWeakSymbolStartEnd_internal(maplib, name, start, end, self, &version, &vername, &veropt, elfsym)) {
+            found = 1;
+        }
+    }
+    if(found) {
         if(start && end && *end==*start) {  // object is of 0 sized, try to see an "_END" object of null size
             uintptr_t start2, end2;
             char* buff = (char*)box_malloc(strlen(name) + strlen("_END") + 1);
@@ -726,6 +879,11 @@ int GetGlobalWeakSymbolStartEnd(lib_t *maplib, const char* name, uintptr_t* star
     #endif
     // not found...
     return 0;
+}
+
+int GetGlobalWeakSymbolStartEnd(lib_t *maplib, const char* name, uintptr_t* start, uintptr_t* end, elfheader_t *self, int version, const char* vername, int veropt, void** elfsym)
+{
+    return GetGlobalWeakSymbolStartEndKind(maplib, name, start, end, self, version, vername, veropt, elfsym, WEFT_SYM_KIND_UNKNOWN);
 }
 
 elfheader_t* GetGlobalSymbolElf(lib_t *maplib, const char* name, int version, const char* vername, int veropt)

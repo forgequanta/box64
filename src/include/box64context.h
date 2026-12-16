@@ -151,6 +151,8 @@ typedef struct box64context_s {
     dic_t               *versym;        // dictionnary of versioned symbols
     kh_mapsymbols_t     *globdata;      // GLOBAL_DAT relocation for COPY mapping in main elf
     kh_mapsymbols_t     *uniques;       // symbols with STB_GNU_UNIQUE bindings
+    void*               weft_symbol_resolver;       // embedded engine resolver hook (task 4.6)
+    void*               weft_symbol_resolver_user;
 
     kh_threadstack_t    *stacksizes;    // stack sizes attributes for thread (temporary)
     bridge_t            *system;        // other bridges

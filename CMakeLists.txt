@@ -1462,8 +1462,12 @@ if(WEFT_ENGINE)
     add_custom_command(
         OUTPUT "${WEFT_MY_SYMBOLS_C}"
         COMMAND sh "${BOX64_ROOT}/libweft/gen_my_symbol_table.sh"
-                "${WEFT_MY_SYMBOLS_C}" $<TARGET_OBJECTS:mainobj>
-        DEPENDS mainobj "${BOX64_ROOT}/libweft/gen_my_symbol_table.sh"
+                "${WEFT_MY_SYMBOLS_C}"
+                "${BOX64_ROOT}/src/wrapped/generated/wrapper.h"
+                $<TARGET_OBJECTS:mainobj>
+        DEPENDS mainobj
+                "${BOX64_ROOT}/libweft/gen_my_symbol_table.sh"
+                "${BOX64_ROOT}/src/wrapped/generated/wrapper.h"
         VERBATIM)
     add_custom_target(weft_my_symbol_table DEPENDS "${WEFT_MY_SYMBOLS_C}")
     add_library(weft_my_symbols OBJECT "${WEFT_MY_SYMBOLS_C}")

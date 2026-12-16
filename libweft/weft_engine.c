@@ -36,7 +36,11 @@
 #include "librarian.h"
 #include "pathcoll.h"
 #include "fileutils.h"
+#include "bridge.h"
+#include "alternate.h"
+#include "wrapper.h"
 #include "emu/x64emu_private.h"
+#include "emu/x87emu_private.h"
 
 extern char** environ;
 extern int box64_quit;
@@ -58,7 +62,21 @@ void weft_reset_all_helpers(void);
 void weft_load_env_defaults(void);
 void weft_initialize_system_info(void);
 void weft_set_log_stream(FILE* stream, char* name);
+wrapper_t weft_engine_lookup_wrapper(const char* name);
+void weft_box64_set_exit_policy(int policy);
+int weft_box64_get_exit_policy(void);
 extern FILE* ftrace;
+
+typedef struct weft_callback_entry {
+    struct weft_callback_entry* next;
+    weft_engine* engine;
+    void* host_entry;
+    char* signature;
+    uintptr_t bridge;
+    uint32_t token;
+    int valid;
+    wrapper_t fallback;
+} weft_callback_entry_t;
 
 struct weft_engine {
     int initialized;
@@ -76,6 +94,10 @@ struct weft_engine {
     int log_stream_changed;
     box64env_t saved_box64env;
     int saved_box64env_valid;
+    int saved_exit_policy;
+    weft_callback_entry_t* callbacks;
+    weft_engine_callback_dispatch_fn callback_dispatch;
+    void* callback_dispatch_user;
 };
 
 static pthread_mutex_t g_engine_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -230,6 +252,21 @@ static x64emu_t* ensure_emu(weft_engine* e)
     return emu;
 }
 
+static void free_callback_entries(weft_engine* e)
+{
+    weft_callback_entry_t* p = e->callbacks;
+    e->callbacks = NULL;
+    e->callback_dispatch = NULL;
+    e->callback_dispatch_user = NULL;
+    while (p) {
+        weft_callback_entry_t* next = p->next;
+        __atomic_store_n(&p->valid, 0, __ATOMIC_RELEASE);
+        box_free(p->signature);
+        box_free(p);
+        p = next;
+    }
+}
+
 static void restore_log_stream(weft_engine* e)
 {
     if (e->log_stream_changed) {
@@ -316,6 +353,8 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     // so that the engine config stays isolated from the host process.
     e->saved_box64env = box64env;
     e->saved_box64env_valid = 1;
+    e->saved_exit_policy = weft_box64_get_exit_policy();
+    weft_box64_set_exit_policy((int)c.exit_policy);
     e->saved_ftrace = ftrace;
     e->saved_ftrace_name = ftrace_name;
     if (e->log_file) {
@@ -429,11 +468,13 @@ fail:
         if (stack_allocated && st && stsz)
             munmap(st, stsz);
     }
+    free_callback_entries(e);
     restore_log_stream(e);
     if (e->saved_box64env_valid) {
         box64env = e->saved_box64env;
         e->saved_box64env_valid = 0;
     }
+    weft_box64_set_exit_policy(e->saved_exit_policy);
     box64_quit = 0;
     box64_guest_name = NULL;
     g_active_engine = NULL;
@@ -480,12 +521,14 @@ void weft_engine_cleanup(weft_engine* e)
         box64_quit = 0;
         box64_guest_name = NULL;
     }
+    free_callback_entries(e);
 
     restore_log_stream(e);
     if (e->saved_box64env_valid) {
         box64env = e->saved_box64env;
         e->saved_box64env_valid = 0;
     }
+    weft_box64_set_exit_policy(e->saved_exit_policy);
     g_active_engine = NULL;
     pthread_mutex_unlock(&g_engine_mutex);
     pthread_mutex_destroy(&e->op_lock);
@@ -713,6 +756,7 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     emu->quit = 0;
     emu->error = 0;
     emu->flags.quitonlongjmp = 0;
+    weft_clear_error();
 
     DynaCall(emu, (uintptr_t)entry, 0);
 
@@ -753,26 +797,348 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     emu->flags = saved.flags;
     emu->quit = saved.quit;
     emu->error = saved.error;
-    weft_clear_error();
+    /* Keep a diagnostic set by a callback wrapper during guest execution;
+     * validation errors were cleared just before DynaCall above. */
     return WEFT_OK;
+}
+
+static void weft_callback_fill_regs(x64emu_t* emu, weft_guest_regs* r)
+{
+    memset(r, 0, sizeof(*r));
+    r->rax = emu->regs[_RAX].q[0];
+    r->rbx = emu->regs[_RBX].q[0];
+    r->rcx = emu->regs[_RCX].q[0];
+    r->rdx = emu->regs[_RDX].q[0];
+    r->rsi = emu->regs[_RSI].q[0];
+    r->rdi = emu->regs[_RDI].q[0];
+    r->rbp = emu->regs[_RBP].q[0];
+    r->rsp = emu->regs[_RSP].q[0];
+    r->r8 = emu->regs[_R8].q[0];
+    r->r9 = emu->regs[_R9].q[0];
+    r->r10 = emu->regs[_R10].q[0];
+    r->r11 = emu->regs[_R11].q[0];
+    r->r12 = emu->regs[_R12].q[0];
+    r->r13 = emu->regs[_R13].q[0];
+    r->r14 = emu->regs[_R14].q[0];
+    r->r15 = emu->regs[_R15].q[0];
+    r->rip = emu->ip.q[0];
+    r->rflags = emu->eflags.x64;
+    for (int i = 0; i < 16; ++i) {
+        sse_regs_t* x = getXMM(emu, i);
+        r->xmm[i][0] = x->q[0];
+        r->xmm[i][1] = x->q[1];
+    }
+}
+
+static void weft_callback_zero_return(x64emu_t* emu)
+{
+    R_RAX = 0;
+    R_RDX = 0;
+    for (int i = 0; i < 2; ++i) {
+        sse_regs_t* x = getXMM(emu, i);
+        x->q[0] = 0;
+        x->q[1] = 0;
+    }
+}
+
+static void weft_callback_write_return(x64emu_t* emu,
+                                       const weft_guest_regs* out,
+                                       const unsigned char x87_ret[16],
+                                       uint32_t flags)
+{
+    R_RAX = out->rax;
+    R_RDX = out->rdx;
+    for (int i = 0; i < 2; ++i) {
+        sse_regs_t* x = getXMM(emu, i);
+        x->q[0] = out->xmm[i][0];
+        x->q[1] = out->xmm[i][1];
+    }
+    if (flags & WEFT_ENGINE_CALLBACK_X87_RETURN) {
+        fpu_do_push(emu);
+        memcpy(&STld(0).ld, x87_ret, 10);
+        LD2D(&STld(0), &ST(0).d);
+        STld(0).uref = ST0.q;
+    }
+}
+
+static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc);
+
+static int weft_callback_token_in_use_locked(weft_engine* e, uint32_t token,
+                                             const weft_callback_entry_t* skip)
+{
+    if (!token)
+        return 0;
+    for (weft_callback_entry_t* it = e->callbacks; it; it = it->next) {
+        if (it == skip)
+            continue;
+        if (__atomic_load_n(&it->token, __ATOMIC_ACQUIRE) == token)
+            return 1;
+    }
+    return 0;
+}
+
+static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
+{
+    weft_callback_entry_t* rec = (weft_callback_entry_t*)fnc;
+    if (!emu || !rec || !rec->engine)
+        return;
+    uint32_t token = __atomic_load_n(&rec->token, __ATOMIC_ACQUIRE);
+    if (!__atomic_load_n(&rec->valid, __ATOMIC_ACQUIRE)) {
+        weft_callback_zero_return(emu);
+        weft_set_error("weft_engine_callback_bridge: host entry %p (\"%s\", "
+                       "token %u) is tombstoned/unregistered",
+                       rec->host_entry, rec->signature, (unsigned)token);
+        printf_log(LOG_NONE,
+                   "weft-engine: callback bridge for %p (\"%s\", token %u) is "
+                   "tombstoned/unregistered\n",
+                   rec->host_entry, rec->signature, (unsigned)token);
+        return;
+    }
+    weft_engine* e = rec->engine;
+    weft_engine_callback_dispatch_fn dispatch =
+        __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE);
+    if (dispatch) {
+        weft_guest_regs in_regs, out_regs;
+        unsigned char x87_ret[16];
+        uint32_t flags = 0;
+        char errbuf[512];
+        char* user = __atomic_load_n(&e->callback_dispatch_user,
+                                     __ATOMIC_ACQUIRE);
+        weft_callback_fill_regs(emu, &in_regs);
+        out_regs = in_regs;
+        memset(x87_ret, 0, sizeof(x87_ret));
+        errbuf[0] = '\0';
+        int rc = dispatch(user, rec->host_entry, rec->signature, token,
+                          &in_regs, &out_regs, x87_ret, &flags, errbuf,
+                          sizeof(errbuf));
+        if (rc == WEFT_OK) {
+            weft_callback_write_return(emu, &out_regs, x87_ret, flags);
+            return;
+        }
+        weft_callback_zero_return(emu);
+        weft_set_error("weft_engine_callback_bridge: dispatch failed for host "
+                       "entry %p (\"%s\", token %u) rc=%d: %s",
+                       rec->host_entry, rec->signature, (unsigned)token, rc,
+                       errbuf[0] ? errbuf : "unknown error");
+        printf_log(LOG_NONE,
+                   "weft-engine: callback bridge dispatch failed for %p "
+                   "(\"%s\", token %u): %s (rc=%d)\n",
+                   rec->host_entry, rec->signature, (unsigned)token,
+                   errbuf[0] ? errbuf : "unknown error", rc);
+        return;
+    }
+    if (__atomic_load_n(&rec->valid, __ATOMIC_ACQUIRE) && rec->fallback) {
+        rec->fallback(emu, (uintptr_t)rec->host_entry);
+        return;
+    }
+    weft_callback_zero_return(emu);
+    weft_set_error("weft_engine_callback_bridge: no dispatcher and no scalar "
+                   "fallback wrapper for signature \"%s\" (host entry %p)",
+                   rec->signature, rec->host_entry);
+    printf_log(LOG_NONE,
+               "weft-engine: callback bridge has no dispatcher/fallback for "
+               "signature \"%s\" (host entry %p)\n",
+               rec->signature, rec->host_entry);
 }
 
 void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
                                        const char* signature, uint32_t token)
 {
-    (void)host_entry;
-    (void)signature;
-    (void)token;
-    weft_set_error("weft_engine_make_callback_bridge is not implemented yet");
-    return NULL;
+    if (!e || !e->initialized) {
+        weft_set_error("weft_engine_make_callback_bridge: engine is not initialized");
+        return NULL;
+    }
+    if (!host_entry) {
+        weft_set_error("weft_engine_make_callback_bridge: NULL host entry");
+        return NULL;
+    }
+    if (!signature || !*signature) {
+        weft_set_error("weft_engine_make_callback_bridge: empty signature");
+        return NULL;
+    }
+    if (!my_context || !my_context->system) {
+        weft_set_error("weft_engine_make_callback_bridge: engine context is unavailable");
+        return NULL;
+    }
+    wrapper_t fallback = weft_engine_lookup_wrapper(signature);
+
+    pthread_mutex_lock(&e->op_lock);
+    for (weft_callback_entry_t* it = e->callbacks; it; it = it->next) {
+        if (it->host_entry == host_entry) {
+            if (strcmp(it->signature, signature) != 0) {
+                int active = __atomic_load_n(&it->valid, __ATOMIC_ACQUIRE);
+                weft_set_error(
+                    "weft_engine_make_callback_bridge: host entry %p already "
+                    "%s with signature \"%s\" (conflicts with \"%s\")",
+                    host_entry, active ? "bridged" : "tombstoned", it->signature,
+                    signature);
+                pthread_mutex_unlock(&e->op_lock);
+                return NULL;
+            }
+            if (__atomic_load_n(&it->valid, __ATOMIC_ACQUIRE)) {
+                void* existing = (void*)it->bridge;
+                pthread_mutex_unlock(&e->op_lock);
+                weft_clear_error();
+                return existing;
+            }
+            /* Tombstoned record: reactivate the same bridge brick with the
+             * new token; the alternate mapping cannot be replaced, so only
+             * the same host entry + signature can be reused. */
+            int have_dispatch =
+                __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE) != NULL;
+            if (!have_dispatch && !it->fallback) {
+                pthread_mutex_unlock(&e->op_lock);
+                weft_set_error(
+                    "weft_engine_make_callback_bridge: unsupported signature "
+                    "\"%s\" without a callback dispatcher", signature);
+                return NULL;
+            }
+            if (weft_callback_token_in_use_locked(e, token, it)) {
+                pthread_mutex_unlock(&e->op_lock);
+                weft_set_error("weft_engine_make_callback_bridge: token %u is "
+                               "already used by another callback bridge",
+                               (unsigned)token);
+                return NULL;
+            }
+            __atomic_store_n(&it->token, token, __ATOMIC_RELEASE);
+            __atomic_store_n(&it->valid, 1, __ATOMIC_RELEASE);
+            void* existing = (void*)it->bridge;
+            pthread_mutex_unlock(&e->op_lock);
+            weft_clear_error();
+            return existing;
+        }
+    }
+
+    int have_dispatch =
+        __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE) != NULL;
+    if (!have_dispatch && !fallback) {
+        pthread_mutex_unlock(&e->op_lock);
+        weft_set_error("weft_engine_make_callback_bridge: unsupported signature \"%s\"",
+                       signature);
+        return NULL;
+    }
+    if (weft_callback_token_in_use_locked(e, token, NULL)) {
+        pthread_mutex_unlock(&e->op_lock);
+        weft_set_error("weft_engine_make_callback_bridge: token %u is already "
+                       "used by another callback bridge",
+                       (unsigned)token);
+        return NULL;
+    }
+
+    weft_callback_entry_t* ne = (weft_callback_entry_t*)box_calloc(1, sizeof(*ne));
+    if (!ne) {
+        pthread_mutex_unlock(&e->op_lock);
+        weft_set_error("weft_engine_make_callback_bridge: out of memory");
+        return NULL;
+    }
+    ne->signature = box_strdup(signature);
+    if (!ne->signature) {
+        box_free(ne);
+        pthread_mutex_unlock(&e->op_lock);
+        weft_set_error("weft_engine_make_callback_bridge: out of memory");
+        return NULL;
+    }
+    ne->engine = e;
+    ne->host_entry = (void*)host_entry;
+    ne->token = token;
+    ne->valid = 1;
+    ne->fallback = fallback;
+    uintptr_t br = AddBridge(my_context->system,
+                             weft_engine_callback_bridge_wrapper, ne, 0,
+                             ne->signature);
+    if (!br) {
+        box_free(ne->signature);
+        box_free(ne);
+        pthread_mutex_unlock(&e->op_lock);
+        weft_set_error("weft_engine_make_callback_bridge: AddBridge failed for %p "
+                       "signature \"%s\"", host_entry, signature);
+        return NULL;
+    }
+    addAlternate((void*)host_entry, (void*)br);
+    ne->bridge = br;
+    ne->next = e->callbacks;
+    e->callbacks = ne;
+    pthread_mutex_unlock(&e->op_lock);
+    weft_clear_error();
+    return (void*)br;
+}
+
+int weft_engine_set_callback_dispatcher(weft_engine* e,
+                                        weft_engine_callback_dispatch_fn fn,
+                                        void* user)
+{
+    if (!e || !e->initialized) {
+        weft_set_error("weft_engine_set_callback_dispatcher: engine is not initialized");
+        return WEFT_ERR_NOT_INIT;
+    }
+    pthread_mutex_lock(&e->op_lock);
+    if (fn) {
+        __atomic_store_n(&e->callback_dispatch_user, user, __ATOMIC_RELEASE);
+        __atomic_store_n(&e->callback_dispatch, fn, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&e->callback_dispatch, (weft_engine_callback_dispatch_fn)NULL,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&e->callback_dispatch_user, (void*)NULL,
+                         __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&e->op_lock);
+    weft_clear_error();
+    return WEFT_OK;
+}
+
+int weft_engine_invalidate_callback_bridge(weft_engine* e,
+                                           const void* host_entry,
+                                           const char* signature)
+{
+    if (!e || !e->initialized) {
+        weft_set_error("weft_engine_invalidate_callback_bridge: engine is not initialized");
+        return WEFT_ERR_NOT_INIT;
+    }
+    if (!host_entry || !signature || !*signature) {
+        weft_set_error("weft_engine_invalidate_callback_bridge: NULL host entry or empty signature");
+        return WEFT_ERR_INVALID;
+    }
+    pthread_mutex_lock(&e->op_lock);
+    for (weft_callback_entry_t* it = e->callbacks; it; it = it->next) {
+        if (it->host_entry == host_entry &&
+            strcmp(it->signature, signature) == 0) {
+            __atomic_store_n(&it->valid, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&e->op_lock);
+            weft_clear_error();
+            return WEFT_OK;
+        }
+    }
+    pthread_mutex_unlock(&e->op_lock);
+    weft_set_error("weft_engine_invalidate_callback_bridge: no callback "
+                   "bridge for host entry %p with signature \"%s\"",
+                   host_entry, signature);
+    return WEFT_ERR_NOT_FOUND;
+}
+
+void weft_internal_note_exit_error(int code)
+{
+    weft_set_error("guest exit(%d) suppressed by WEFT_EXIT_RETURN_ERROR", code);
+    printf_log(LOG_NONE,
+               "weft-engine: guest exit(%d) suppressed by WEFT_EXIT_RETURN_ERROR\n",
+               code);
 }
 
 int weft_engine_set_symbol_resolver(weft_engine* e, void* fn, void* user)
 {
-    (void)fn;
-    (void)user;
-    weft_set_error("weft_engine_set_symbol_resolver is not implemented yet");
-    return WEFT_ERR_UNSUPPORTED;
+    if (!e || !e->initialized) {
+        weft_set_error("weft_engine_set_symbol_resolver: engine is not initialized");
+        return WEFT_ERR_NOT_INIT;
+    }
+    if (!my_context) {
+        weft_set_error("weft_engine_set_symbol_resolver: engine context is unavailable");
+        return WEFT_ERR_NOT_INIT;
+    }
+    pthread_mutex_lock(&e->op_lock);
+    my_context->weft_symbol_resolver = fn;
+    my_context->weft_symbol_resolver_user = fn ? user : NULL;
+    pthread_mutex_unlock(&e->op_lock);
+    weft_clear_error();
+    return WEFT_OK;
 }
 
 int weft_engine_handle_signal(weft_engine* e, int sig, siginfo_t* info, ucontext_t* uc)
