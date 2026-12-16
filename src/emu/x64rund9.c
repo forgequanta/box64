@@ -94,6 +94,7 @@ uintptr_t RunD9(x64emu_t *emu, rex_t rex, uintptr_t addr)
         case 0xE0:  /* FCHS */
             {
                 int i = fpu_ld80_raw_valid(emu, 0);
+                fpu_ll_clear(emu, 0);
                 ST0.d = -ST0.d;
                 if(i) {
 #ifdef HAVE_LD80BITS
@@ -109,6 +110,7 @@ uintptr_t RunD9(x64emu_t *emu, rex_t rex, uintptr_t addr)
         case 0xE1:  /* FABS */
             {
                 int i = fpu_ld80_raw_valid(emu, 0);
+                fpu_ll_clear(emu, 0);
                 ST0.d = fabs(ST0.d);
                 if(i) {
 #ifdef HAVE_LD80BITS
@@ -131,95 +133,93 @@ uintptr_t RunD9(x64emu_t *emu, rex_t rex, uintptr_t addr)
 
         case 0xE8:  /* FLD1 */
             fpu_do_push(emu);
-            ST0.d = 1.0;
+            fpu_st_set_ld_exact(emu, 0, 1.0L);
             break;
         case 0xE9:  /* FLDL2T */
             fpu_do_push(emu);
-            ST0.d = L2T;
+            fpu_st_set_ld_exact(emu, 0, 3.321928094887362347870319429489390176L);
             break;
         case 0xEA:  /* FLDL2E */
             fpu_do_push(emu);
-            ST0.d = L2E;
+            fpu_st_set_ld_exact(emu, 0, 1.442695040888963407359924681001892137L);
             break;
         case 0xEB:  /* FLDPI */
             fpu_do_push(emu);
-            ST0.d = PI;
+            fpu_st_set_ld_exact(emu, 0, 3.141592653589793238462643383279502884L);
             break;
         case 0xEC:  /* FLDLG2 */
             fpu_do_push(emu);
-            ST0.d = LG2;
+            fpu_st_set_ld_exact(emu, 0, 0.301029995663981195213738894724493027L);
             break;
         case 0xED:  /* FLDLN2 */
             fpu_do_push(emu);
-            ST0.d = LN2;
+            fpu_st_set_ld_exact(emu, 0, 0.693147180559945309417232121458176568L);
             break;
         case 0xEE:  /* FLDZ */
             fpu_do_push(emu);
-            ST0.d = 0.0;
+            fpu_st_set_ld_exact(emu, 0, 0.0L);
             break;
 
         case 0xF0:  /* F2XM1 */
-            if (ST0.d == 0)
-                break;
-            // Using the expm1 instead of exp2(ST0)-1 can avoid losing precision much,
-            // expecially when ST0 is close to zero (which loses the precise when -1).
-            // printf("%a, %a\n", LN2 * ST0.d, expm1(LN2 * ST0.d));
-            ST0.d = expm1(LN2 * ST0.d);
-            //    = 2^ST0 - 1 + error. (in math)
+            {
+                long double x = fpu_st_get_ld(emu, 0);
+                if (x == 0.0L)
+                    break;
+                fpu_st_set_ld(emu, 0, expm1l(0.693147180559945309417232121458176568L * x));
+            }
             break;
         case 0xF1:  /* FYL2X */
-            ST(1).d *= log2(ST0.d);
+            fpu_st_set_ld(emu, 1, fpu_st_get_ld(emu, 1) * log2l(fpu_st_get_ld(emu, 0)));
             fpu_do_pop(emu);
             break;
         case 0xF2:  /* FPTAN */
             oldround = fpu_setround(emu);
-            ST0.d = tan(ST0.d);
+            fpu_st_set_ld(emu, 0, tanl(fpu_st_get_ld(emu, 0)));
             fesetround(oldround);
             fpu_do_push(emu);
-            ST0.d = 1.0;
+            fpu_st_set_ld_exact(emu, 0, 1.0L);
             emu->sw.f.F87_C2 = 0;
             break;
         case 0xF3:  /* FPATAN */
             oldround = fpu_setround(emu);
-            ST1.d = atan2(ST1.d, ST0.d);
+            fpu_st_set_ld(emu, 1, atan2l(fpu_st_get_ld(emu, 1), fpu_st_get_ld(emu, 0)));
             fesetround(oldround);
             fpu_do_pop(emu);
             break;
         case 0xF4:  /* FXTRACT */
-            fpu_do_push(emu);
-            if(isnan(ST1.d)) {
-                ST0.d = ST1.d;
-            } else if(isinf(ST1.d)) {
-                ST0.d = ST1.d;
-                ST1.d = INFINITY;
-            } else if(ST1.d==0.0) {
-                ST0.d = ST1.d;
-                ST1.d = -INFINITY;
-            } else {
-                // LD80bits doesn't have implicit "1" bit, so need to adjust for that
-                ST0.d = frexp(ST1.d, &tmp32s)*2;
-                ST1.d = tmp32s-1;
+            {
+                fpu_do_push(emu);
+                long double v = fpu_st_get_ld(emu, 1);
+                if (isnan(v)) {
+                    fpu_st_set_ld(emu, 0, v);
+                } else if (isinf(v)) {
+                    fpu_st_set_ld(emu, 0, v);
+                    fpu_st_set_ld(emu, 1, INFINITY);
+                } else if (v == 0.0L) {
+                    fpu_st_set_ld(emu, 0, v);
+                    fpu_st_set_ld(emu, 1, -INFINITY);
+                } else {
+                    int e = 0;
+                    long double m = frexpl(v, &e) * 2.0L;
+                    fpu_st_set_ld(emu, 0, m);
+                    fpu_st_set_ld(emu, 1, (long double)(e - 1));
+                }
             }
             break;
 
         case 0xF5:  /* FPREM1 */
             {
-                double x = ST0.d, y = ST1.d;
+                long double x = fpu_st_get_ld(emu, 0), y = fpu_st_get_ld(emu, 1);
                 int q = 0;
                 if (isnan(x) || isnan(y)) {
-                    ST0.d = fpu_quiet_nan(isnan(x) ? x : y);
-                } else if (isinf(x) || y == 0.0) {
+                    fpu_st_set_ld(emu, 0, isnan(x) ? x : y);
+                } else if (isinf(x) || y == 0.0L) {
 #if !defined(_WIN32) && !defined(__MINGW32__)
                     feraiseexcept(FE_INVALID);
 #endif
-                    ST0.q = X87_REAL_INDEFINITE_DOUBLE;
+                    fpu_st_set_indefinite(emu, 0);
                 } else {
-#if defined(_WIN32) || defined(__MINGW32__)
-                    q = (int)round(x / y);
-                    ST0.d = x - (y * q);
-#else
-                    ST0.d = remquo(x, y, &q);
-#endif
+                    fpu_st_set_ld(emu, 0, remquol(x, y, &q));
                 }
                 q &= 7;
                 emu->sw.f.F87_C2 = 0;
@@ -241,31 +241,26 @@ uintptr_t RunD9(x64emu_t *emu, rex_t rex, uintptr_t addr)
         case 0xF8:  /* FPREM */
             {
                 int go = 1;
-                if(fpu_ld80_raw_valid(emu, 0) && fpu_ld80_raw_valid(emu, 1)) {
+                if(fpu_st_get_ld(emu, 0) != 0.0L && fpu_ld80_raw_valid(emu, 0) && fpu_ld80_raw_valid(emu, 1)) {
                     // try a full precision fpre alternative
                     if(full_ld_fprem(emu))
                         go = 0;
                 }
                 if(go) {
-                    double x = ST0.d, y = ST1.d;
+                    long double x = fpu_st_get_ld(emu, 0), y = fpu_st_get_ld(emu, 1);
                     int64_t q = 0;
                     if (isnan(x) || isnan(y)) {
-                        ST0.d = fpu_quiet_nan(isnan(x) ? x : y);
+                        fpu_st_set_ld(emu, 0, isnan(x) ? x : y);
                         q = 0;
-                    } else if (isinf(x) || y == 0.0) {
+                    } else if (isinf(x) || y == 0.0L) {
 #if !defined(_WIN32) && !defined(__MINGW32__)
                         feraiseexcept(FE_INVALID);
 #endif
-                        ST0.q = X87_REAL_INDEFINITE_DOUBLE;
+                        fpu_st_set_indefinite(emu, 0);
                         q = 0;
                     } else {
-#if defined(_WIN32) || defined(__MINGW32__)
-                        q = (int64_t)trunc(x / y);
-                        ST0.d = x - (y * q);
-#else
-                        ST0.d = fmod(x, y);
-                        q = (int64_t)trunc(x / y);
-#endif
+                        fpu_st_set_ld(emu, 0, fmodl(x, y));
+                        q = (int64_t)truncl(x / y);
                     }
                     q &= 7;
                     emu->sw.f.F87_C2 = 0;
@@ -276,47 +271,51 @@ uintptr_t RunD9(x64emu_t *emu, rex_t rex, uintptr_t addr)
             }
             break;
         case 0xF9:  /* FYL2XP1 */
-            // Using the log1p instead of log2(ST0+1) can avoid losing precision much,
-            // expecially when ST0 is close to zero (which loses the precise when +1).
-            ST(1).d = (ST(1).d * log1p(ST0.d)) / M_LN2;
-            //      = ST1 * log2(ST0 + 1) + error. (in math)
+            fpu_st_set_ld(emu, 1, (fpu_st_get_ld(emu, 1) * log1pl(fpu_st_get_ld(emu, 0))) / 0.693147180559945309417232121458176568L);
             fpu_do_pop(emu);
             break;
         case 0xFA:  /* FSQRT */
             oldround = fpu_setround(emu);
-            if (isnan(ST0.d))
-                ST0.d = fpu_quiet_nan(ST0.d);
-            else if(ST0.d < 0.0)
-                ST0.q = X87_REAL_INDEFINITE_DOUBLE;
-            else
-                ST0.d = sqrt(ST0.d);
-            if(!emu->cw.f.C87_PC) ST0.d = fpu_narrow(ST0.d);
+            {
+                long double v = fpu_st_get_ld(emu, 0);
+                if (isnan(v))
+                    fpu_st_set_ld(emu, 0, v);
+                else if (v < 0.0L)
+                    fpu_st_set_indefinite(emu, 0);
+                else
+                    fpu_st_set_ld(emu, 0, sqrtl(v));
+            }
             fesetround(oldround);
             break;
         case 0xFB:  /* FSINCOS */
-            fpu_do_push(emu);
-            oldround = fpu_setround(emu);
-            sincos(ST1.d, &ST1.d, &ST0.d);
-            fesetround(oldround);
-            emu->sw.f.F87_C2 = 0;
+            {
+                fpu_do_push(emu);
+                oldround = fpu_setround(emu);
+                long double x = fpu_st_get_ld(emu, 1);
+                long double sv = sinl(x), cv = cosl(x);
+                fpu_st_set_ld(emu, 1, sv);
+                fpu_st_set_ld(emu, 0, cv);
+                fesetround(oldround);
+                emu->sw.f.F87_C2 = 0;
+            }
             break;
         case 0xFC:  /* FRNDINT */
-            ST0.d = fpu_round(emu, ST0.d);
+            fpu_st_set_ld(emu, 0, fpu_round_ld(emu, fpu_st_get_ld(emu, 0)));
             break;
         case 0xFD:  /* FSCALE */
             oldround = fpu_setround(emu);
-            ST0.d = fpu_fscale(ST0.d, ST1.d);
+            fpu_st_set_ld(emu, 0, fpu_fscale_ld(fpu_st_get_ld(emu, 0), fpu_st_get_ld(emu, 1)));
             fesetround(oldround);
             break;
         case 0xFE:  /* FSIN */
             oldround = fpu_setround(emu);
-            ST0.d = sin(ST0.d);
+            fpu_st_set_ld(emu, 0, sinl(fpu_st_get_ld(emu, 0)));
             fesetround(oldround);
             emu->sw.f.F87_C2 = 0;
             break;
         case 0xFF:  /* FCOS */
             oldround = fpu_setround(emu);
-            ST0.d = cos(ST0.d);
+            fpu_st_set_ld(emu, 0, cosl(fpu_st_get_ld(emu, 0)));
             fesetround(oldround);
             emu->sw.f.F87_C2 = 0;
             break;
@@ -329,18 +328,18 @@ uintptr_t RunD9(x64emu_t *emu, rex_t rex, uintptr_t addr)
             case 0:     /* FLD ST0, Ed float */
                 GETE4(0);
                 fpu_do_push(emu);
-                ST0.d = fpu_quiet_nan(fpu_from_float(*(float*)ED));
+                fpu_st_set_ld_exact(emu, 0, fpu_quiet_nan(fpu_from_float(*(float*)ED)));
                 break;
             case 2:     /* FST Ed, ST0 */
                 GETE4(0);
                 oldround = fpu_setround(emu);
-                *(float*)ED = fpu_to_float(ST0.d);
+                *(float*)ED = (float)fpu_st_get_ld(emu, 0);
                 fesetround(oldround);
                 break;
             case 3:     /* FSTP Ed, ST0 */
                 GETE4(0);
                 oldround = fpu_setround(emu);
-                *(float*)ED = fpu_to_float(ST0.d);
+                *(float*)ED = (float)fpu_st_get_ld(emu, 0);
                 fesetround(oldround);
                 fpu_do_pop(emu);
                 break;

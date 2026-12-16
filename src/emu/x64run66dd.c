@@ -90,7 +90,7 @@ uintptr_t Run66DD(x64emu_t *emu, rex_t rex, uintptr_t addr)
                     char* p =(char*)ED;
                     p += 14;
                     for (int i=0; i<8; ++i) {
-                        LD2D(p, &ST(i).d);
+                        fpu_st_set_raw(emu, i, p);
                         p+=10;
                     }
                 }
@@ -105,7 +105,10 @@ uintptr_t Run66DD(x64emu_t *emu, rex_t rex, uintptr_t addr)
                     char* p =(char*)ED;
                     p += 14;
                     for (int i=0; i<8; ++i) {
-                        D2LD(&ST(i).d, p);
+                        if (fpu_ld80_raw_valid(emu, i))
+                            memcpy(p, &STld(i).ld, 10);
+                        else
+                            D2LD(&ST(i).d, p);
                         p+=10;
                     }
                 }

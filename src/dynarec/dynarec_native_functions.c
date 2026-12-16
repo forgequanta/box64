@@ -30,10 +30,10 @@
 
 void native_fstp(x64emu_t* emu, void* p)
 {
-    if(ST0.q!=STld(0).uref)
-        D2LD(&ST0.d, p);
-    else
+    if(fpu_ld80_raw_valid(emu, 0))
         memcpy(p, &STld(0).ld, 10);
+    else
+        D2LD(&ST0.d, p);
 }
 
 void native_print_armreg(x64emu_t* emu, uintptr_t reg, uintptr_t n)
@@ -224,9 +224,7 @@ void native_fild64(x64emu_t* emu, int64_t* ed)
 {
     int64_t tmp;
     memcpy(&tmp, ed, sizeof(tmp));
-    ST0.d = tmp;
-    STll(0).sq = tmp;
-    STll(0).sref = ST0.sq;
+    fpu_st_set_ld_exact(emu, 0, (long double)tmp);
 }
 
 void native_fbstp(x64emu_t* emu, uint8_t* ed)
@@ -237,30 +235,30 @@ void native_fbstp(x64emu_t* emu, uint8_t* ed)
 void native_fistp64(x64emu_t* emu, int64_t* ed)
 {
     // used of memcpy to avoid aligments issues
-    if(STll(0).sref==ST(0).sq) {
-        memcpy(ed, &STll(0).sq, sizeof(int64_t));
-    } else {
-        int64_t tmp;
-        if(isgreater(ST0.d, (double)(int64_t)0x7fffffffffffffffLL) || isless(ST0.d, (double)(int64_t)0x8000000000000000LL) || !isfinite(ST0.d))
-            tmp = 0x8000000000000000LL;
-        else
-            tmp = fpu_round(emu, ST0.d);
-        memcpy(ed, &tmp, sizeof(tmp));
-    }
+    long double v = fpu_round_ld(emu, fpu_st_get_ld(emu, 0));
+    int64_t tmp;
+    if(!isfinite(v) || v >= 9223372036854775808.0L || v < -9223372036854775808.0L)
+        tmp = 0x8000000000000000LL;
+    else
+        tmp = (int64_t)v;
+    memcpy(ed, &tmp, sizeof(tmp));
 }
 
 void native_fistt64(x64emu_t* emu, int64_t* ed)
 {
     // used of memcpy to avoid alignments issues
-    int64_t tmp = ST0.d;
+    long double v = truncl(fpu_st_get_ld(emu, 0));
+    int64_t tmp;
+    if(!isfinite(v) || v >= 9223372036854775808.0L || v < -9223372036854775808.0L)
+        tmp = 0x8000000000000000LL;
+    else
+        tmp = (int64_t)v;
     memcpy(ed, &tmp, sizeof(tmp));
 }
 
 void native_fld(x64emu_t* emu, uint8_t* ed)
 {
-    memcpy(&STld(0).ld, ed, 10);
-    LD2D(&STld(0), &ST(0).d);
-    STld(0).uref = ST0.q;
+    fpu_st_set_raw(emu, 0, ed);
 }
 
 void native_ud(x64emu_t* emu)
@@ -323,7 +321,10 @@ void native_fsave(x64emu_t* emu, uint8_t* ed)
     uint8_t* p = ed;
     p += 28;
     for (int i=0; i<8; ++i) {
-        D2LD(&ST(i).d, p);
+        if (fpu_ld80_raw_valid(emu, i))
+            memcpy(p, &STld(i).ld, 10);
+        else
+            D2LD(&ST(i).d, p);
         p+=10;
     }
     reset_fpu(emu);
@@ -335,7 +336,10 @@ void native_fsave16(x64emu_t* emu, uint8_t* ed)
     uint8_t* p = ed;
     p += 14;
     for (int i=0; i<8; ++i) {
-        D2LD(&ST(i).d, p);
+        if (fpu_ld80_raw_valid(emu, i))
+            memcpy(p, &STld(i).ld, 10);
+        else
+            D2LD(&ST(i).d, p);
         p+=10;
     }
     reset_fpu(emu);
@@ -347,7 +351,7 @@ void native_frstor(x64emu_t* emu, uint8_t* ed)
     uint8_t* p = ed;
     p += 28;
     for (int i=0; i<8; ++i) {
-        LD2D(p, &ST(i).d);
+        fpu_st_set_raw(emu, i, p);
         p+=10;
     }
 
@@ -359,7 +363,7 @@ void native_frstor16(x64emu_t* emu, uint8_t* ed)
     uint8_t* p = ed;
     p += 14;
     for (int i=0; i<8; ++i) {
-        LD2D(p, &ST(i).d);
+        fpu_st_set_raw(emu, i, p);
         p+=10;
     }
 

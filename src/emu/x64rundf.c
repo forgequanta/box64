@@ -29,7 +29,7 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
 {
     uint8_t nextop;
     int16_t tmp16s;
-    double tmpd;
+    long double tmpd;
     int64_t tmp64s;
     reg64_t *oped;
     #ifdef TEST_INTERPRETER
@@ -79,7 +79,7 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
         #ifndef HAVE_LD80BITS
             if (!fpu_fcomi_ld80(emu, nextop&7))
         #endif
-                fpu_fcomi(emu, ST(nextop&7).d);   // bad, should handle QNaN and IA interrupt
+                fpu_fcomi_st(emu, nextop & 7);   // bad, should handle QNaN and IA interrupt
             fpu_do_pop(emu);
             break;
 
@@ -91,7 +91,7 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
         case 0xF5:
         case 0xF6:
         case 0xF7:
-            fpu_fcomi(emu, ST(nextop&7).d);
+            fpu_fcomi_st(emu, nextop & 7);
             fpu_do_pop(emu);
             break;
 
@@ -103,11 +103,11 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
             GETEW(0);
             tmp16s = EW->sword[0];
             fpu_do_push(emu);
-            ST0.d = tmp16s;
+            fpu_st_set_ld_exact(emu, 0, (long double)tmp16s);
             break;
         case 1: /* FISTTP Ew, ST0 */
             GETEW(0);
-            tmpd = trunc(ST0.d);
+            tmpd = truncl(fpu_st_get_ld(emu, 0));
             if(tmpd > (double)(int32_t)0x7fff || tmpd < -(double)(int32_t)0x8000 || !isfinite(tmpd)) {
                 fpu_raise_invalid(emu);
                 EW->sword[0] = 0x8000;
@@ -117,7 +117,7 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
             break;
         case 2: /* FIST Ew, ST0 */
             GETEW(0);
-            tmpd = fpu_round(emu, ST0.d);
+            tmpd = fpu_round_ld(emu, fpu_st_get_ld(emu, 0));
             if(tmpd > (double)(int32_t)0x7fff || tmpd < -(double)(int32_t)0x8000 || !isfinite(tmpd)) {
                 fpu_raise_invalid(emu);
                 EW->sword[0] = 0x8000;
@@ -126,7 +126,7 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
             break;
         case 3: /* FISTP Ew, ST0 */
             GETEW(0);
-            tmpd = fpu_round(emu, ST0.d);
+            tmpd = fpu_round_ld(emu, fpu_st_get_ld(emu, 0));
             if(tmpd > (double)(int32_t)0x7fff || tmpd < -(double)(int32_t)0x8000 || !isfinite(tmpd)) {
                 fpu_raise_invalid(emu);
                 EW->sword[0] = 0x8000;
@@ -143,9 +143,7 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
             GETE8(0);
             tmp64s = ED->sq[0];
             fpu_do_push(emu);
-            ST0.d = tmp64s;
-            STll(0).sq = tmp64s;
-            STll(0).sref = ST0.sq;
+            fpu_st_set_ld_exact(emu, 0, (long double)tmp64s);
             break;
         case 6: /* FBSTP tbytes, ST0 */
             GETET(0);
@@ -154,16 +152,12 @@ uintptr_t RunDF(x64emu_t *emu, rex_t rex, uintptr_t addr)
             break;
         case 7: /* FISTP i64 */
             GETE8(0);
-            if(STll(0).sref==ST(0).sq)
-                ED->sq[0] = STll(0).sq;
-            else {
-                tmpd = fpu_round(emu, ST0.d);
-                if(tmpd >= (double)0x8000000000000000LL || tmpd < -(double)0x8000000000000000LL || !isfinite(tmpd)) {
-                    fpu_raise_invalid(emu);
-                    ED->sq[0] = 0x8000000000000000LL;
-                } else
-                    ED->sq[0] = tmpd;
-            }
+            tmpd = fpu_round_ld(emu, fpu_st_get_ld(emu, 0));
+            if(tmpd >= 9223372036854775808.0L || tmpd < -9223372036854775808.0L || !isfinite(tmpd)) {
+                fpu_raise_invalid(emu);
+                ED->sq[0] = 0x8000000000000000LL;
+            } else
+                ED->sq[0] = (int64_t)tmpd;
             fpu_do_pop(emu);
             break;
         default:

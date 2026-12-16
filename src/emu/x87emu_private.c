@@ -27,9 +27,12 @@ void reset_fpu(x64emu_t* emu)
 {
     memset(emu->x87, 0, sizeof(emu->x87));
     memset(emu->fpu_ld, 0, sizeof(emu->fpu_ld));
+    memset(emu->fpu_ll, 0, sizeof(emu->fpu_ll));
     emu->top = 0;
-    for(int i=0; i<8; ++i)
+    for(int i=0; i<8; ++i) {
         fpu_ld80_clear(emu, i);
+        fpu_ll_clear(emu, i);
+    }
     emu->cw.x16 = 0x37F;
     emu->sw.x16 = 0x0000;
     emu->fpu_ip = 0;
@@ -39,10 +42,11 @@ void reset_fpu(x64emu_t* emu)
 
 void fpu_fbst(x64emu_t* emu, uint8_t* d) {
     uint64_t tmp = 0;
-    uint8_t sign = signbit(ST0.d) ? 0x80 : 0x00;
-    double v = fpu_round(emu, ST0.d);
+    long double lv = fpu_st_get_ld(emu, 0);
+    uint8_t sign = signbit(lv) ? 0x80 : 0x00;
+    long double v = fpu_round_ld(emu, lv);
     if (isfinite(v))
-        tmp = llabs((int64_t)v);
+        tmp = (uint64_t)llabs((int64_t)v);
     memset(d, 0, 10);
     for (int i = 0; i < 9 && tmp; ++i) {
         uint8_t digit = tmp % 100;
@@ -54,19 +58,19 @@ void fpu_fbst(x64emu_t* emu, uint8_t* d) {
 
 void fpu_fbld(x64emu_t* emu, uint8_t* s) {
     uint8_t p;
-    uint64_t tmp = 0;
-    uint64_t m = 1;
+    long double tmp = 0.0L;
+    long double m = 1.0L;
     for (int i=0; i<9; ++i) {
         p =*(s++);
         tmp += m * (p&0x0f);
-        m *= 10;
+        m *= 10.0L;
         tmp += m * ((p>>4)&0x0f);
-        m *= 10;
+        m *= 10.0L;
     }
-    ST0.d = tmp;
     p = *(s++);
     if(p&0x80)
-        ST0.d = -ST0.d;
+        tmp = -tmp;
+    fpu_st_set_ld_exact(emu, 0, tmp);
 }
 
 
@@ -228,6 +232,376 @@ void D2LD(void* d, void* ld)
     memcpy((char*)ld + 8, &val.b, 2);*/
 }
 
+// Decode an x87 80-bit extended value into the host long double format.
+// On hosts where long double is binary128 this preserves all 64 significand
+// bits (and more) for emulation of x87 arithmetic.
+long double fpu_ld80_to_ld(const longdouble_t* ld)
+{
+    uint64_t lower = ld->l.lower;
+    uint16_t upper = ld->l.upper;
+    int sign = upper >> 15;
+    int exp = upper & 0x7fff;
+    if (exp == 0x7fff) {
+        if (lower == 0x8000000000000000ULL)
+            return sign ? -INFINITY : INFINITY;
+        return sign ? -NAN : NAN;
+    }
+    if (!lower && !exp)
+        return sign ? -0.0L : 0.0L;
+    long double m = (long double)lower;
+    int e = exp ? exp : 1;
+    long double v = ldexpl(m, e - BIAS80 - 63);
+    return sign ? -v : v;
+}
+
+#ifndef HAVE_LD80BITS
+static int fpu_ld80_precision_bits(x64emu_t* emu)
+{
+    switch (emu->cw.f.C87_PC) {
+        case 0: return 24;
+        case 2: return 53;
+        default: return 64;
+    }
+}
+
+static int fpu_ld80_should_round_up(long double frac, uint64_t mant, int neg, int rounding)
+{
+    if (frac == 0.0L)
+        return 0;
+    switch (rounding) {
+        case ROUND_Nearest:
+            if (frac > 0.5L)
+                return 1;
+            if (frac < 0.5L)
+                return 0;
+            return (int)(mant & 1);
+        case ROUND_Down:
+            return neg;
+        case ROUND_Up:
+            return !neg;
+        case ROUND_Chop:
+        default:
+            return 0;
+    }
+}
+
+static void fpu_ld80_encode(longdouble_t* out, long double v, int rounding, int precision)
+{
+    int neg = signbit(v) ? 1 : 0;
+    uint16_t sign = neg ? 0x8000 : 0;
+    if (isnan(v)) {
+        out->l.lower = 0xC000000000000000ULL;
+        out->l.upper = sign | 0x7fff;
+        return;
+    }
+    if (isinf(v)) {
+        out->l.lower = 0x8000000000000000ULL;
+        out->l.upper = sign | 0x7fff;
+        return;
+    }
+    long double av = fabsl(v);
+    if (av == 0.0L) {
+        out->l.lower = 0;
+        out->l.upper = sign;
+        return;
+    }
+
+    int e = 0;
+    long double frac = frexpl(av, &e);
+    int unbiased = e - 1;
+    int p = precision;
+    if (p < 24) p = 24;
+    if (p > 64) p = 64;
+
+    int biased = unbiased + BIAS80;
+    if (biased <= 0) {
+        // Subnormal x87 value: units of 2^-16445 (2^(1-BIAS80-63)).
+        long double scaled = ldexpl(av, BIAS80 + 62);
+        long double lo = floorl(scaled);
+        uint64_t mant = 0;
+        if (lo >= 18446744073709551616.0L)
+            mant = UINT64_MAX;
+        else
+            mant = (uint64_t)lo;
+        if (fpu_ld80_should_round_up(scaled - lo, mant, neg, rounding)) {
+            if (mant != UINT64_MAX)
+                ++mant;
+        }
+        if (mant == 0) {
+            out->l.lower = 0;
+            out->l.upper = sign;
+        } else if (mant < (1ULL << 63)) {
+            out->l.lower = mant;
+            out->l.upper = sign;
+        } else {
+            out->l.lower = (1ULL << 63);
+            out->l.upper = sign | 1;
+        }
+        return;
+    }
+
+    long double scaled = ldexpl(frac, p);
+    long double lo = floorl(scaled);
+    uint64_t mant;
+    if (lo >= 18446744073709551616.0L)
+        mant = UINT64_MAX;
+    else
+        mant = (uint64_t)lo;
+    uint64_t maxmant = (p == 64) ? UINT64_MAX : ((1ULL << p) - 1);
+    if (fpu_ld80_should_round_up(scaled - lo, mant, neg, rounding)) {
+        if (mant == maxmant) {
+            mant = 1ULL << (p - 1);
+            ++unbiased;
+            biased = unbiased + BIAS80;
+        } else {
+            ++mant;
+        }
+    }
+    if (biased >= 0x7fff) {
+        out->l.lower = 0x8000000000000000ULL;
+        out->l.upper = sign | 0x7fff;
+        return;
+    }
+    if (biased <= 0) {
+        // Rounding at min-normal boundary fell back into subnormal range.
+        long double scaled_sub = ldexpl(av, BIAS80 + 62);
+        long double lo_sub = floorl(scaled_sub);
+        uint64_t msub = (lo_sub >= 18446744073709551616.0L) ? UINT64_MAX : (uint64_t)lo_sub;
+        if (fpu_ld80_should_round_up(scaled_sub - lo_sub, msub, neg, rounding) && msub != UINT64_MAX)
+            ++msub;
+        out->l.lower = msub;
+        out->l.upper = sign;
+        return;
+    }
+    if (p < 64)
+        mant <<= (64 - p);
+    out->l.lower = mant;
+    out->l.upper = sign | (uint16_t)biased;
+}
+#endif
+
+long double fpu_st_get_ld(x64emu_t* emu, int i)
+{
+#ifdef HAVE_LD80BITS
+    if (fpu_ld80_raw_valid(emu, i))
+        return STld(i).ld;
+    return (long double)ST(i).d;
+#else
+    if (BOX64ENV(x87_no80bits))
+        return (long double)ST(i).d;
+    if (fpu_ld80_raw_valid(emu, i))
+        return fpu_ld80_to_ld(&STld(i).ld);
+    return (long double)ST(i).d;
+#endif
+}
+
+void fpu_st_get_raw(x64emu_t* emu, int i, longdouble_t* raw)
+{
+    memset(raw, 0, sizeof(*raw));
+    if (fpu_ld80_raw_valid(emu, i)) {
+        *raw = STld(i).ld;
+        return;
+    }
+#ifdef HAVE_LD80BITS
+    long double v = (long double)ST(i).d;
+    memcpy(raw, &v, 10);
+#else
+    D2LD(&ST(i).d, raw);
+#endif
+}
+
+void fpu_st_set_ld(x64emu_t* emu, int i, long double v)
+{
+#ifdef HAVE_LD80BITS
+    STld(i).ld = v;
+    ST(i).d = (double)v;
+    STld(i).uref = ST(i).q;
+#else
+    if (BOX64ENV(x87_no80bits)) {
+        ST(i).d = (double)v;
+        if (!emu->cw.f.C87_PC)
+            ST(i).d = fpu_narrow(ST(i).d);
+        fpu_ld80_clear(emu, i);
+        return;
+    }
+    fpu_ld80_encode(&STld(i).ld, v, emu->cw.f.C87_RD, fpu_ld80_precision_bits(emu));
+    ST(i).d = (double)fpu_ld80_to_ld(&STld(i).ld);
+    STld(i).uref = ST(i).q;
+#endif
+    fpu_ll_clear(emu, i);
+}
+
+void fpu_st_set_ld_exact(x64emu_t* emu, int i, long double v)
+{
+#ifdef HAVE_LD80BITS
+    STld(i).ld = v;
+    ST(i).d = (double)v;
+    STld(i).uref = ST(i).q;
+#else
+    if (BOX64ENV(x87_no80bits)) {
+        ST(i).d = (double)v;
+        fpu_ld80_clear(emu, i);
+        return;
+    }
+    fpu_ld80_encode(&STld(i).ld, v, ROUND_Nearest, 64);
+    ST(i).d = (double)fpu_ld80_to_ld(&STld(i).ld);
+    STld(i).uref = ST(i).q;
+#endif
+    fpu_ll_clear(emu, i);
+}
+
+void fpu_st_set_double(x64emu_t* emu, int i, double v)
+{
+#ifdef HAVE_LD80BITS
+    fpu_st_set_ld_exact(emu, i, (long double)v);
+#else
+    if (BOX64ENV(x87_no80bits)) {
+        ST(i).d = v;
+        fpu_ld80_clear(emu, i);
+        return;
+    }
+    longdouble_t raw = {0};
+    D2LD(&v, &raw);
+    STld(i).ld = raw;
+    ST(i).d = v;
+    STld(i).uref = ST(i).q;
+    fpu_ll_clear(emu, i);
+#endif
+}
+
+void fpu_st_set_raw(x64emu_t* emu, int i, const void* raw)
+{
+    memcpy(&STld(i).ld, raw, 10);
+#ifdef HAVE_LD80BITS
+    ST(i).d = (double)STld(i).ld;
+#else
+    if (BOX64ENV(x87_no80bits))
+        LD2D(&STld(i), &ST(i).d);
+    else
+        ST(i).d = (double)fpu_ld80_to_ld(&STld(i).ld);
+#endif
+    STld(i).uref = ST(i).q;
+    fpu_ll_clear(emu, i);
+}
+
+void fpu_st_set_indefinite(x64emu_t* emu, int i)
+{
+    ST(i).q = X87_REAL_INDEFINITE_DOUBLE;
+#ifdef HAVE_LD80BITS
+    STld(i).ld = -NAN;
+#else
+    STld(i).ld.l.lower = 0xC000000000000000ULL;
+    STld(i).ld.l.upper = 0xFFFF;
+#endif
+    STld(i).uref = ST(i).q;
+    fpu_ll_clear(emu, i);
+}
+
+long double fpu_round_ld(x64emu_t* emu, long double d)
+{
+    if (!isfinite(d))
+        return d;
+    switch (emu->cw.f.C87_RD) {
+        case ROUND_Nearest: {
+            int round = fegetround();
+            fesetround(FE_TONEAREST);
+            long double res = nearbyintl(d);
+            fesetround(round);
+            return res;
+        }
+        case ROUND_Down:
+            return floorl(d);
+        case ROUND_Up:
+            return ceill(d);
+        case ROUND_Chop:
+        default:
+            return truncl(d);
+    }
+}
+
+long double fpu_fscale_ld(long double a, long double b)
+{
+    if (isnan(a) || isnan(b))
+        return isnan(a) ? a : b;
+    if (isinf(b)) {
+        if (b > 0) {
+            if (a == 0.0L)
+                return -NAN;
+            return copysignl(INFINITY, a);
+        }
+        if (isinf(a))
+            return -NAN;
+        return copysignl(0.0L, a);
+    }
+    if (a == 0.0L || isinf(a))
+        return a;
+    if (b > INT32_MAX)
+        b = INT32_MAX;
+    else if (b < INT32_MIN)
+        b = INT32_MIN;
+    return ldexpl(a, (int)b);
+}
+
+void fpu_fcom_ld(x64emu_t* emu, long double b)
+{
+    long double a = fpu_st_get_ld(emu, 0);
+    emu->sw.f.F87_C1 = 0;
+    if (isnan(a) || isnan(b)) {
+        emu->sw.f.F87_C0 = 1;
+        emu->sw.f.F87_C2 = 1;
+        emu->sw.f.F87_C3 = 1;
+    } else if (a > b) {
+        emu->sw.f.F87_C0 = 0;
+        emu->sw.f.F87_C2 = 0;
+        emu->sw.f.F87_C3 = 0;
+    } else if (a < b) {
+        emu->sw.f.F87_C0 = 1;
+        emu->sw.f.F87_C2 = 0;
+        emu->sw.f.F87_C3 = 0;
+    } else {
+        emu->sw.f.F87_C0 = 0;
+        emu->sw.f.F87_C2 = 0;
+        emu->sw.f.F87_C3 = 1;
+    }
+}
+
+void fpu_fcom_st(x64emu_t* emu, int i)
+{
+    fpu_fcom_ld(emu, fpu_st_get_ld(emu, i));
+}
+
+void fpu_fcomi_st(x64emu_t* emu, int i)
+{
+#ifndef HAVE_LD80BITS
+    if (fpu_fcomi_ld80(emu, i))
+        return;
+#endif
+    long double a = fpu_st_get_ld(emu, 0);
+    long double b = fpu_st_get_ld(emu, i);
+    RESET_FLAGS(emu);
+    CLEAR_FLAG(F_AF);
+    CLEAR_FLAG(F_OF);
+    CLEAR_FLAG(F_SF);
+    emu->sw.f.F87_C1 = 0;
+    if (isnan(a) || isnan(b)) {
+        SET_FLAG(F_CF);
+        SET_FLAG(F_PF);
+        SET_FLAG(F_ZF);
+    } else if (a > b) {
+        CLEAR_FLAG(F_CF);
+        CLEAR_FLAG(F_PF);
+        CLEAR_FLAG(F_ZF);
+    } else if (a < b) {
+        SET_FLAG(F_CF);
+        CLEAR_FLAG(F_PF);
+        CLEAR_FLAG(F_ZF);
+    } else {
+        CLEAR_FLAG(F_CF);
+        CLEAR_FLAG(F_PF);
+        SET_FLAG(F_ZF);
+    }
+}
+
 double FromLD(void* ld)
 {
     if(BOX64ENV(x87_no80bits))
@@ -240,10 +614,11 @@ double FromLD(void* ld)
 #ifndef HAVE_LD80BITS
 long double LD2localLD(void* ld)
 {
-    // local implementation may not be try Quad precision, but double-double precision, so simple way to keep the 80bits precision in the conversion
-    double ret; // cannot add = 0; it break factorio (issue when calling fmodl)
-    LD2D(ld, &ret);
-    return ret;
+    if (BOX64ENV(x87_no80bits))
+        return *(double*)ld;
+    longdouble_t raw;
+    memcpy(&raw, ld, sizeof(raw));
+    return fpu_ld80_to_ld(&raw);
 }
 #else
 long double LD2localLD(void* ld)

@@ -27,6 +27,15 @@ uintptr_t dynarec64_DC(dynarec_la64_t* dyn, uintptr_t addr, uintptr_t ip, int ni
     (void)ip;
     (void)need_epilog;
 
+#ifndef HAVE_LD80BITS
+    /* x87 extended-precision state is kept in the raw 80-bit fpu_ld cache.
+       The LSX register cache only holds doubles and cannot preserve precision
+       across arithmetic, so let the interpreter handle x87 instructions on
+       hosts without native 80-bit long double. */
+    DEFAULT;
+    return addr;
+#endif
+
     uint8_t nextop = F8;
     uint8_t wback;
     uint8_t u8;

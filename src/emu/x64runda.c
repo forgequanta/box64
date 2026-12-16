@@ -88,7 +88,7 @@ uintptr_t RunDA(x64emu_t *emu, rex_t rex, uintptr_t addr)
         break;
     
     case 0xE9:      /* FUCOMPP */
-        fpu_fcom(emu, ST1.d);   // bad, should handle QNaN and IA interrupt
+        fpu_fcom_st(emu, 1);   // bad, should handle QNaN and IA interrupt
         fpu_do_pop(emu);
         fpu_do_pop(emu);
         break;
@@ -100,42 +100,36 @@ uintptr_t RunDA(x64emu_t *emu, rex_t rex, uintptr_t addr)
         switch((nextop>>3)&7) {
             case 0:     /* FIADD ST0, Ed int */
                 GETE4(0);
-                ST0.d = fpu_check_invalid(ST0.d + ED->sdword[0], ST0.d, ED->sdword[0]);
-                if(!emu->cw.f.C87_PC) ST0.d = fpu_narrow(ST0.d);
+                fpu_st_set_ld(emu, 0, fpu_st_get_ld(emu, 0) + (long double)ED->sdword[0]);
                 break;
             case 1:     /* FIMUL ST0, Ed int */
                 GETE4(0);
-                ST0.d = fpu_check_invalid(ST0.d * ED->sdword[0], ST0.d, ED->sdword[0]);
-                if(!emu->cw.f.C87_PC) ST0.d = fpu_narrow(ST0.d);
+                fpu_st_set_ld(emu, 0, fpu_st_get_ld(emu, 0) * (long double)ED->sdword[0]);
                 break;
             case 2:     /* FICOM ST0, Ed int */
                 GETE4(0);
-                fpu_fcom(emu, ED->sdword[0]);
+                fpu_fcom_ld(emu, (long double)ED->sdword[0]);
                 break;
             case 3:     /* FICOMP ST0, Ed int */
                 GETE4(0);
-                fpu_fcom(emu, ED->sdword[0]);
+                fpu_fcom_ld(emu, (long double)ED->sdword[0]);
                 fpu_do_pop(emu);
                 break;
             case 4:     /* FISUB ST0, Ed int */
                 GETE4(0);
-                ST0.d = fpu_check_invalid(ST0.d - ED->sdword[0], ST0.d, ED->sdword[0]);
-                if(!emu->cw.f.C87_PC) ST0.d = fpu_narrow(ST0.d);
+                fpu_st_set_ld(emu, 0, fpu_st_get_ld(emu, 0) - (long double)ED->sdword[0]);
                 break;
             case 5:     /* FISUBR ST0, Ed int */
                 GETE4(0);
-                ST0.d = fpu_check_invalid((double)ED->sdword[0] - ST0.d, (double)ED->sdword[0], ST0.d);
-                if(!emu->cw.f.C87_PC) ST0.d = fpu_narrow(ST0.d);
+                fpu_st_set_ld(emu, 0, (long double)ED->sdword[0] - fpu_st_get_ld(emu, 0));
                 break;
             case 6:     /* FIDIV ST0, Ed int */
                 GETE4(0);
-                ST0.d = fpu_check_invalid(ST0.d / ED->sdword[0], ST0.d, ED->sdword[0]);
-                if(!emu->cw.f.C87_PC) ST0.d = fpu_narrow(ST0.d);
+                fpu_st_set_ld(emu, 0, fpu_st_get_ld(emu, 0) / (long double)ED->sdword[0]);
                 break;
             case 7:     /* FIDIVR ST0, Ed int */
                 GETE4(0);
-                ST0.d = fpu_check_invalid((double)ED->sdword[0] / ST0.d, (double)ED->sdword[0], ST0.d);
-                if(!emu->cw.f.C87_PC) ST0.d = fpu_narrow(ST0.d);
+                fpu_st_set_ld(emu, 0, (long double)ED->sdword[0] / fpu_st_get_ld(emu, 0));
                 break;
         }
         fesetround(oldround);

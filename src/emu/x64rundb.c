@@ -31,7 +31,7 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
 {
     uint8_t nextop;
     int32_t tmp32s;
-    double tmpd;
+    long double tmpd;
     reg64_t *oped;
     #ifdef TEST_INTERPRETER
     x64emu_t*emu = test->emu;
@@ -119,7 +119,7 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
     #ifndef HAVE_LD80BITS
         if (!fpu_fcomi_ld80(emu, nextop&7))
     #endif
-            fpu_fcomi(emu, ST(nextop&7).d);   // bad, should handle QNaN and IA interrupt
+            fpu_fcomi_st(emu, nextop & 7);   // bad, should handle QNaN and IA interrupt
         break;
 
     case 0xF0:  /* FCOMI ST0, STx */
@@ -133,7 +133,7 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
     #ifndef HAVE_LD80BITS
         if (!fpu_fcomi_ld80(emu, nextop&7))
     #endif
-            fpu_fcomi(emu, ST(nextop&7).d);
+            fpu_fcomi_st(emu, nextop & 7);
         break;
 
     default:
@@ -144,11 +144,11 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
             case 0: /* FILD ST0, Ed */
                 GETE4(0);
                 fpu_do_push(emu);
-                ST0.d = ED->sdword[0];
+                fpu_st_set_ld_exact(emu, 0, (long double)ED->sdword[0]);
                 break;
             case 1: /* FISTTP Ed, ST0 */
                 GETE4(0);
-                tmpd = trunc(ST0.d);
+                tmpd = truncl(fpu_st_get_ld(emu, 0));
                 if(tmpd > (double)0x7fffffff || tmpd < -(double)0x80000000U || !isfinite(tmpd)) {
                     fpu_raise_invalid(emu);
                     ED->sdword[0] = 0x80000000;
@@ -158,7 +158,7 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
                 break;
             case 2: /* FIST Ed, ST0 */
                 GETE4(0);
-                tmpd = fpu_round(emu, ST0.d);
+                tmpd = fpu_round_ld(emu, fpu_st_get_ld(emu, 0));
                 if(tmpd > (double)0x7fffffff || tmpd < -(double)0x80000000U || !isfinite(tmpd)) {
                     fpu_raise_invalid(emu);
                     ED->sdword[0] = 0x80000000;
@@ -169,7 +169,7 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
                 break;
             case 3: /* FISTP Ed, ST0 */
                 GETE4(0);
-                tmpd = fpu_round(emu, ST0.d);
+                tmpd = fpu_round_ld(emu, fpu_st_get_ld(emu, 0));
                 if(tmpd > (double)0x7fffffff || tmpd < -(double)0x80000000U || !isfinite(tmpd)) {
                     fpu_raise_invalid(emu);
                     ED->sdword[0] = 0x80000000;
@@ -182,9 +182,7 @@ uintptr_t RunDB(x64emu_t *emu, rex_t rex, uintptr_t addr)
             case 5: /* FLD ST0, Et */
                 GETET(0);
                 fpu_do_push(emu);
-                memcpy(&STld(0).ld, ED, 10);
-                LD2D(&STld(0), &ST(0).d);
-                STld(0).uref = ST0.q;
+                fpu_st_set_raw(emu, 0, ED);
                 break;
             case 7: /* FSTP tbyte */
                 GETET(0);

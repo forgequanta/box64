@@ -149,9 +149,21 @@ static inline double fpu_fscale(double a, double b)
 
 // Use a NaN payload as invalid marker so a valid +0.0 reference stays usable.
 #define FPU_LD80_INVALID_REF UINT64_C(0x7ff8deadbeefc0de)
+// The integer fast-path cache is valid only while its sref matches ST(i).q.
+#define FPU_LL_INVALID_REF FPU_LD80_INVALID_REF
+static inline void fpu_ll_clear(x64emu_t* emu, int i)
+{
+    STll(i).sref = FPU_LL_INVALID_REF;
+    STll(i).sq = 0;
+}
+static inline int fpu_ll_valid(x64emu_t* emu, int i)
+{
+    return STll(i).sref != FPU_LL_INVALID_REF && STll(i).sref == ST(i).sq;
+}
 static inline void fpu_ld80_clear(x64emu_t* emu, int i)
 {
     STld(i).uref = FPU_LD80_INVALID_REF;
+    fpu_ll_clear(emu, i);
 }
 
 static inline int fpu_ld80_raw_valid(x64emu_t* emu, int i)
@@ -165,18 +177,35 @@ static inline void fpu_ld80_copy(x64emu_t* emu, int dst, int src)
     if(fpu_ld80_raw_valid(emu, src))
         STld(dst) = STld(src);
     else
-        fpu_ld80_clear(emu, dst);
+        STld(dst).uref = FPU_LD80_INVALID_REF;
+    fpu_ll_clear(emu, dst);
 }
 
 static inline void fpu_ld80_swap(x64emu_t* emu, int a, int b)
 {
     uint64_t q = ST(a).q;
     fpu_ld_t tmp = STld(a);
+    fpu_ll_t tmpll = STll(a);
     ST(a).q = ST(b).q;
     ST(b).q = q;
     STld(a) = STld(b);
     STld(b) = tmp;
+    STll(a) = STll(b);
+    STll(b) = tmpll;
 }
+
+long double fpu_st_get_ld(x64emu_t* emu, int i);
+void fpu_st_get_raw(x64emu_t* emu, int i, longdouble_t* raw);
+void fpu_st_set_ld(x64emu_t* emu, int i, long double v);
+void fpu_st_set_ld_exact(x64emu_t* emu, int i, long double v);
+void fpu_st_set_double(x64emu_t* emu, int i, double v);
+void fpu_st_set_raw(x64emu_t* emu, int i, const void* raw);
+void fpu_st_set_indefinite(x64emu_t* emu, int i);
+void fpu_fcom_ld(x64emu_t* emu, long double b);
+void fpu_fcom_st(x64emu_t* emu, int i);
+void fpu_fcomi_st(x64emu_t* emu, int i);
+long double fpu_round_ld(x64emu_t* emu, long double d);
+long double fpu_fscale_ld(long double a, long double b);
 
 static inline void fpu_do_push(x64emu_t* emu)
 {
@@ -367,7 +396,13 @@ static inline double fpu_round(x64emu_t* emu, double d) {
 }
 
 static inline void fpu_fxam(x64emu_t* emu) {
-    emu->sw.f.F87_C1 = (ST0.ud[1]&0x80000000)?1:0;
+    longdouble_t raw;
+    fpu_st_get_raw(emu, 0, &raw);
+    uint16_t upper = raw.l.upper;
+    uint64_t lower = raw.l.lower;
+    int exp = upper & 0x7fff;
+    int sign = (upper >> 15) & 1;
+    emu->sw.f.F87_C1 = sign;
     if((emu->fpu_stack<=0) || (emu->fpu_tags&0b11)) {
         //Empty
         emu->sw.f.F87_C3 = 1;
@@ -375,65 +410,66 @@ static inline void fpu_fxam(x64emu_t* emu) {
         emu->sw.f.F87_C0 = 1;
         return;
     }
-    if(isinf(ST0.d))
-    {
-        //Infinity
-        emu->sw.f.F87_C3 = 0;
-        emu->sw.f.F87_C2 = 1;
-        emu->sw.f.F87_C0 = 1;
+    if(exp == 0x7fff) {
+        if(lower == 0x8000000000000000ULL) {
+            //Infinity
+            emu->sw.f.F87_C3 = 0;
+            emu->sw.f.F87_C2 = 1;
+            emu->sw.f.F87_C0 = 1;
+        } else {
+            //NaN
+            emu->sw.f.F87_C3 = 0;
+            emu->sw.f.F87_C2 = 0;
+            emu->sw.f.F87_C0 = 1;
+        }
         return;
     }
-    if(isnan(ST0.d))
-    {
-        //NaN
-        emu->sw.f.F87_C3 = 0;
-        emu->sw.f.F87_C2 = 0;
-        emu->sw.f.F87_C0 = 1;
-        return;
-    }
-    if((ST0.ud[0]|(ST0.ud[1]&0x7fffffff))==0)
-    {
-        //Zero
-        emu->sw.f.F87_C3 = 1;
-        emu->sw.f.F87_C2 = 0;
-        emu->sw.f.F87_C0 = 0;
-        return;
-    }
-    if((ST0.ud[1]&0x7FF00000)==0)
-    {
-        // denormals
-        emu->sw.f.F87_C3 = 1;
-        emu->sw.f.F87_C2 = 1;
-        emu->sw.f.F87_C0 = 0;
+    if(exp == 0) {
+        if(lower == 0) {
+            //Zero
+            emu->sw.f.F87_C3 = 1;
+            emu->sw.f.F87_C2 = 0;
+            emu->sw.f.F87_C0 = 0;
+        } else {
+            //Denormal (including pseudo-denormal encodings)
+            emu->sw.f.F87_C3 = 1;
+            emu->sw.f.F87_C2 = 1;
+            emu->sw.f.F87_C0 = 0;
+        }
         return;
     }
     // normal...
     emu->sw.f.F87_C3 = 0;
     emu->sw.f.F87_C2 = 1;
     emu->sw.f.F87_C0 = 0;
-
 }
 
 static inline void fpu_ftst(x64emu_t* emu) {
+    longdouble_t raw;
+    fpu_st_get_raw(emu, 0, &raw);
+    uint16_t upper = raw.l.upper;
+    uint64_t lower = raw.l.lower;
+    int exp = upper & 0x7fff;
+    int sign = (upper >> 15) & 1;
     emu->sw.f.F87_C1 = 0;
-    if(isnan(ST0.d))
-    {  // TODO: Unsupported and denormal not analysed...
+    if(exp == 0x7fff && lower != 0x8000000000000000ULL) {
+        // NaN / unordered
         emu->sw.f.F87_C3 = 1;
         emu->sw.f.F87_C2 = 1;
         emu->sw.f.F87_C0 = 1;
         return;
     }
-    if(ST0.d==0.0)
-    {
+    if(exp == 0 && lower == 0) {
+        // +/-0.0
         emu->sw.f.F87_C3 = 1;
         emu->sw.f.F87_C2 = 0;
         emu->sw.f.F87_C0 = 0;
         return;
     }
-    // normal...
+    // non-zero (normal, denormal, infinity)
     emu->sw.f.F87_C3 = 0;
     emu->sw.f.F87_C2 = 0;
-    emu->sw.f.F87_C0 = (ST0.ud[1]&0x80000000)?1:0;
+    emu->sw.f.F87_C0 = sign;
 }
 
 static inline void fpu_raise_invalid(x64emu_t* emu) {

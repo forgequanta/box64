@@ -16,6 +16,7 @@
 #include "x64primop.h"
 #include "x64trace.h"
 #include "x87emu_private.h"
+#include "x87emu_setround.h"
 #include "box64context.h"
 #include "bridge.h"
 
@@ -28,6 +29,7 @@ uintptr_t RunDD(x64emu_t *emu, rex_t rex, uintptr_t addr)
 #endif
 {
     uint8_t nextop;
+    int oldround;
     reg64_t *oped;
     #ifdef TEST_INTERPRETER
     x64emu_t*emu = test->emu;
@@ -76,7 +78,7 @@ uintptr_t RunDD(x64emu_t *emu, rex_t rex, uintptr_t addr)
         case 0xE5:
         case 0xE6:
         case 0xE7:
-            fpu_fcom(emu, ST(nextop&7).d);   // bad, should handle QNaN and IA interrupt
+            fpu_fcom_st(emu, nextop & 7);   // bad, should handle QNaN and IA interrupt
             break;
         case 0xE8:  /* FUCOMP ST0, STx */
         case 0xE9:
@@ -86,7 +88,7 @@ uintptr_t RunDD(x64emu_t *emu, rex_t rex, uintptr_t addr)
         case 0xED:
         case 0xEE:
         case 0xEF:
-            fpu_fcom(emu, ST(nextop&7).d);   // bad, should handle QNaN and IA interrupt
+            fpu_fcom_st(emu, nextop & 7);   // bad, should handle QNaN and IA interrupt
             fpu_do_pop(emu);
             break;
 
@@ -97,28 +99,37 @@ uintptr_t RunDD(x64emu_t *emu, rex_t rex, uintptr_t addr)
             case 0: /* FLD double */
                 GETE8(0);
                 fpu_do_push(emu);
-                ST0.d = *(double*)ED;
+                fpu_st_set_double(emu, 0, *(double*)ED);
                 break;
             case 1: /* FISTTP ED qword */
                 GETE8(0);
-                if(STll(0).sref==ST(0).sq)
-                    ED->sq[0] = STll(0).sq;
-                else {
-                    if(isgreater(ST0.d, (double)0x7fffffffffffffffLL) || isless(ST0.d, -(double)0x8000000000000000LL) || !isfinite(ST0.d)) {
+                {
+                    long double v = truncl(fpu_st_get_ld(emu, 0));
+                    if(!isfinite(v) || v >= 9223372036854775808.0L || v < -9223372036854775808.0L) {
                         fpu_raise_invalid(emu);
                         *(uint64_t*)ED = 0x8000000000000000LL;
                     } else
-                        *(int64_t*)ED = ST0.d;
+                        *(int64_t*)ED = (int64_t)v;
                 }
                 fpu_do_pop(emu);
                 break;
             case 2: /* FST double */
                 GETE8(0);
-                *(double*)ED = ST0.d;
+                oldround = fpu_setround(emu);
+                {
+                    long double lv = fpu_st_get_ld(emu, 0);
+                    *(double*)ED = (double)lv;
+                }
+                fesetround(oldround);
                 break;
             case 3: /* FSTP double */
                 GETE8(0);
-                *(double*)ED = ST0.d;
+                oldround = fpu_setround(emu);
+                {
+                    long double lv = fpu_st_get_ld(emu, 0);
+                    *(double*)ED = (double)lv;
+                }
+                fesetround(oldround);
                 fpu_do_pop(emu);
                 break;
             case 4: /* FRSTOR m108byte */
@@ -129,7 +140,7 @@ uintptr_t RunDD(x64emu_t *emu, rex_t rex, uintptr_t addr)
                     char* p =(char*)ED;
                     p += 28;
                     for (int i=0; i<8; ++i) {
-                        LD2D(p, &ST(i).d);
+                        fpu_st_set_raw(emu, i, p);
                         p+=10;
                     }
                 }
@@ -145,7 +156,10 @@ uintptr_t RunDD(x64emu_t *emu, rex_t rex, uintptr_t addr)
                     char* p =(char*)ED;
                     p += 28;
                     for (int i=0; i<8; ++i) {
-                        D2LD(&ST(i).d, p);
+                        if (fpu_ld80_raw_valid(emu, i))
+                            memcpy(p, &STld(i).ld, 10);
+                        else
+                            D2LD(&ST(i).d, p);
                         p+=10;
                     }
                 }

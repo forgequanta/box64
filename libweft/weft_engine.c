@@ -755,6 +755,20 @@ typedef struct weft_saved_emu {
     emu_flags_t flags;
     int quit;
     int error;
+    // Full x87/MMX and MXCSR state so nested weft_engine_call invocations do
+    // not corrupt an outer guest call's floating-point context.
+    mmx87_regs_t x87[8];
+    mmx87_regs_t mmx[8];
+    x87flags_t sw;
+    uint32_t top;
+    int fpu_stack;
+    x87control_t cw;
+    uint16_t dummy_cw;
+    mmxcontrol_t mxcsr;
+    fpu_ld_t fpu_ld[8];
+    fpu_ll_t fpu_ll[8];
+    uint64_t fpu_tags;
+    uintptr_t old_ip;
 } weft_saved_emu_t;
 
 static void weft_emu_guest_stack_bounds(x64emu_t* emu, uintptr_t* lo,
@@ -847,6 +861,18 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     saved.flags = emu->flags;
     saved.quit = emu->quit;
     saved.error = emu->error;
+    memcpy(saved.x87, emu->x87, sizeof(saved.x87));
+    memcpy(saved.mmx, emu->mmx, sizeof(saved.mmx));
+    saved.sw = emu->sw;
+    saved.top = emu->top;
+    saved.fpu_stack = emu->fpu_stack;
+    saved.cw = emu->cw;
+    saved.dummy_cw = emu->dummy_cw;
+    saved.mxcsr = emu->mxcsr;
+    memcpy(saved.fpu_ld, emu->fpu_ld, sizeof(saved.fpu_ld));
+    memcpy(saved.fpu_ll, emu->fpu_ll, sizeof(saved.fpu_ll));
+    saved.fpu_tags = emu->fpu_tags;
+    saved.old_ip = emu->old_ip;
 
     // Build the guest call frame. regs->rsp is treated as the desired entry
     // RSP (SysV entry alignment: RSP%16 == 8, with [RSP] = return address).
@@ -939,6 +965,18 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     emu->flags = saved.flags;
     emu->quit = saved.quit;
     emu->error = saved.error;
+    memcpy(emu->x87, saved.x87, sizeof(saved.x87));
+    memcpy(emu->mmx, saved.mmx, sizeof(saved.mmx));
+    emu->sw = saved.sw;
+    emu->top = saved.top;
+    emu->fpu_stack = saved.fpu_stack;
+    emu->cw = saved.cw;
+    emu->dummy_cw = saved.dummy_cw;
+    emu->mxcsr = saved.mxcsr;
+    memcpy(emu->fpu_ld, saved.fpu_ld, sizeof(saved.fpu_ld));
+    memcpy(emu->fpu_ll, saved.fpu_ll, sizeof(saved.fpu_ll));
+    emu->fpu_tags = saved.fpu_tags;
+    emu->old_ip = saved.old_ip;
     /* Keep a diagnostic set by a callback wrapper during guest execution;
      * validation errors were cleared just before DynaCall above. */
     return WEFT_OK;
