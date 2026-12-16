@@ -207,6 +207,15 @@ static void checkFtrace()
     }
 }
 
+void weft_set_log_stream(FILE* stream, char* name)
+{
+    ftrace = stream ? stream : stderr;
+    ftrace_name = name;
+    trace_fd = -1;
+    if (stream && !name)
+        trace_fd = fileno(stream);
+}
+
 void PrintfFtrace(int prefix, const char* fmt, ...)
 {
     // fallback for logs before init

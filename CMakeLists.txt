@@ -7,6 +7,7 @@ SET(CMAKE_CXX_FLAGS_DEBUG  "-O0 -g")
 
 option(NOBOX64 "Set to ON to NOT build the main box64 binary (usefull for building box64 dll only)" ${NOBOX64})
 option(LIBBOX64 "Set to ON to also build libbox64 shared library" OFF)
+option(WEFT_ENGINE "Set to ON to build the embedded weft-engine shared library" OFF)
 option(RPI3ARM64 "Set to ON if targeting an RaspberryPI3 device with multiarch arm64 and armhf" ${RPI3ARM64})
 option(RPI4ARM64 "Set to ON if targeting an RaspberryPI4 device with multiarch arm64 and armhf" ${RPI4ARM64})
 option(RPI5ARM64 "Set to ON if targeting an RaspberryPi5 device with multiarch arm64 and armhf" ${RPI5ARM64})
@@ -165,7 +166,7 @@ endif()
 
 project(box64 C ASM)
 
-if(LIBBOX64)
+if(LIBBOX64 OR WEFT_ENGINE)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -910,20 +911,22 @@ if(TERMUX)
 endif()
 
 if(NOT STATICBUILD AND (ARM_DYNAREC OR RV64_DYNAREC OR LARCH64_DYNAREC))
-    list(APPEND WRAPPEDS "${BOX64_ROOT}/src/wrapped/wrappedlibpython.c")
+    # Keep libpython integration objects separate from mainobj:
+    # libbox64 links them (with HAVE_WRAPPED_LIBPYTHON), while weft-engine does
+    # not compile or link any of the libpython integration sources.
+    set(LIBPYTHON_WRAPPED_SRC "${BOX64_ROOT}/src/wrapped/wrappedlibpython.c")
     set(LIBPYTHON_SUPPORT_SRC
         "${BOX64_ROOT}/libbox64/src/libpython_slots.c"
         "${BOX64_ROOT}/libbox64/src/libpython_va.c"
         "${BOX64_ROOT}/libbox64/src/libpython_varargs.c"
         "${BOX64_ROOT}/libbox64/src/libpython_tramp.S")
-    set_source_files_properties(${LIBPYTHON_SUPPORT_SRC} PROPERTIES COMPILE_OPTIONS "${CFLAGS}")
-    set_source_files_properties("${BOX64_ROOT}/src/librarian/library.c" PROPERTIES COMPILE_DEFINITIONS HAVE_WRAPPED_LIBPYTHON)
+    set_source_files_properties(${LIBPYTHON_SUPPORT_SRC} ${LIBPYTHON_WRAPPED_SRC} PROPERTIES COMPILE_OPTIONS "${CFLAGS}")
 endif()
 
 # If BOX64_ROOT contains a ".c", the build breaks...
 string(REPLACE ".c" "_private.h" MODROOT ${BOX64_ROOT})
 set(WRAPPEDS_HEAD "${BOX64_ROOT}/src/wrapped/wrappedd3dadapter9_genvate.h")
-foreach(A ${WRAPPEDS})
+foreach(A ${WRAPPEDS} ${LIBPYTHON_WRAPPED_SRC})
     string(REPLACE ".c" "_private.h" C ${A})
     string(REPLACE "${MODROOT}" "${BOX64_ROOT}" B ${C})
     set(WRAPPEDS_HEAD ${WRAPPEDS_HEAD} ${B})
@@ -1394,7 +1397,18 @@ add_dependencies(generate_git_head_target functions_list)
 
 add_library(interpreter OBJECT ${INTERPRETER})
 
+if(LIBPYTHON_SUPPORT_SRC)
+    add_library(libpython_support OBJECT ${LIBPYTHON_SUPPORT_SRC} ${LIBPYTHON_WRAPPED_SRC})
+    add_dependencies(libpython_support WRAPPERS)
+    if(BOX32)
+        add_dependencies(libpython_support WRAPPERS32)
+    endif()
+endif()
+
 add_library(box64_support OBJECT ${BOX64_SUPPORT_SRC})
+if(LIBPYTHON_SUPPORT_SRC)
+    target_compile_definitions(box64_support PRIVATE HAVE_WRAPPED_LIBPYTHON)
+endif()
 add_dependencies(box64_support WRAPPERS)
 if(BOX32)
     add_dependencies(box64_support WRAPPERS32)
@@ -1405,19 +1419,25 @@ if(LIBBOX64)
         ${BOX64_SUPPORT_SRC}
         "${BOX64_ROOT}/libbox64/src/libbox64.c")
     target_compile_definitions(libbox64_support PRIVATE LIBBOX64)
+    if(LIBPYTHON_SUPPORT_SRC)
+        target_compile_definitions(libbox64_support PRIVATE HAVE_WRAPPED_LIBPYTHON)
+    endif()
     add_dependencies(libbox64_support WRAPPERS)
     if(BOX32)
         add_dependencies(libbox64_support WRAPPERS32)
     endif()
 endif()
 
-add_library(mainobj OBJECT ${OS_LINUX_SRC} ${ELFLOADER_SRC} ${WRAPPEDS} ${WRAPPEDS32} ${LIBPYTHON_SUPPORT_SRC})
+add_library(mainobj OBJECT ${OS_LINUX_SRC} ${ELFLOADER_SRC} ${WRAPPEDS} ${WRAPPEDS32})
 add_dependencies(mainobj generate_git_head_target)
 add_dependencies(mainobj generate_dynacache_hashes)
 
 if(LIBBOX64)
     add_library(libbox64 SHARED)
     target_link_libraries(libbox64 mainobj libbox64_support)
+    if(LIBPYTHON_SUPPORT_SRC)
+        target_link_libraries(libbox64 libpython_support)
+    endif()
     add_dependencies(libbox64 WRAPPERS)
     if(BOX32)
         add_dependencies(libbox64 WRAPPERS32)
@@ -1435,9 +1455,60 @@ if(LIBBOX64)
     )
 endif()
 
+if(WEFT_ENGINE)
+    get_filename_component(WEFT_ROOT "${BOX64_ROOT}/../.." ABSOLUTE)
+    set(WEFT_ENGINE_OUTPUT_DIR "${WEFT_ROOT}/build" CACHE PATH "Output directory for libweft-engine.so")
+    set(WEFT_MY_SYMBOLS_C "${CMAKE_BINARY_DIR}/weft_my_symbols.c")
+    add_custom_command(
+        OUTPUT "${WEFT_MY_SYMBOLS_C}"
+        COMMAND sh "${BOX64_ROOT}/libweft/gen_my_symbol_table.sh"
+                "${WEFT_MY_SYMBOLS_C}" $<TARGET_OBJECTS:mainobj>
+        DEPENDS mainobj "${BOX64_ROOT}/libweft/gen_my_symbol_table.sh"
+        VERBATIM)
+    add_custom_target(weft_my_symbol_table DEPENDS "${WEFT_MY_SYMBOLS_C}")
+    add_library(weft_my_symbols OBJECT "${WEFT_MY_SYMBOLS_C}")
+    add_dependencies(weft_my_symbols weft_my_symbol_table)
+
+    add_library(weft_support OBJECT
+        ${BOX64_SUPPORT_SRC}
+        "${BOX64_ROOT}/libweft/weft_engine.c")
+    target_compile_definitions(weft_support PRIVATE WEFT_ENGINE)
+    target_include_directories(weft_support PRIVATE "${WEFT_ROOT}/include")
+    set_source_files_properties("${BOX64_ROOT}/libweft/weft_engine.c" PROPERTIES COMPILE_OPTIONS "${CFLAGS}")
+    add_dependencies(weft_support WRAPPERS)
+    if(BOX32)
+        add_dependencies(weft_support WRAPPERS32)
+    endif()
+
+    add_library(weft-engine SHARED)
+    target_link_libraries(weft-engine mainobj weft_support weft_my_symbols)
+    add_dependencies(weft-engine WRAPPERS)
+    if(BOX32)
+        add_dependencies(weft-engine WRAPPERS32)
+    endif()
+    target_link_libraries(weft-engine c m dl pthread resolv util rt)
+    if(DYNAREC)
+        target_link_libraries(weft-engine dynarec)
+    endif()
+    target_link_libraries(weft-engine interpreter)
+    target_link_options(weft-engine PRIVATE
+        -Wl,--no-as-needed
+        -Wl,-Bsymbolic
+        "-Wl,--version-script=${BOX64_ROOT}/libweft/weft_engine.map")
+    set_target_properties(weft-engine PROPERTIES
+        OUTPUT_NAME "weft-engine"
+        PREFIX "lib"
+        SUFFIX ".so"
+        LIBRARY_OUTPUT_DIRECTORY "${WEFT_ENGINE_OUTPUT_DIR}"
+    )
+endif()
+
 if(NOT NOBOX64)
     add_executable(${BOX64} "${BOX64_ROOT}/src/main.c")
     target_link_libraries(${BOX64} mainobj box64_support)
+    if(LIBPYTHON_SUPPORT_SRC)
+        target_link_libraries(${BOX64} libpython_support)
+    endif()
     set_target_properties(${BOX64} PROPERTIES ENABLE_EXPORTS ON)
     add_dependencies(${BOX64} WRAPPERS)
     if(BOX32)

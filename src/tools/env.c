@@ -1166,3 +1166,49 @@ int IsAddrMappingLoadAndClean(uintptr_t addr)
     return 0;
     #endif
 }
+
+// Reset parser-global tables so an embedded engine can re-initialize in the
+// same process. Must be called before fini_custommem_helper unmaps its blocks.
+// Keys/values are intentionally left allocated because top-level box64env
+// string fields may still point into them; the next LoadEnvVariables resets
+// those fields anyway.
+void weft_fini_env_files(void)
+{
+    if (box64env_entries) {
+        kh_destroy(box64env_entry, box64env_entries);
+        box64env_entries = NULL;
+    }
+    if (box64env_entries_wildcard) {
+        kh_destroy(box64env_entry, box64env_entries_wildcard);
+        box64env_entries_wildcard = NULL;
+    }
+    if (mapping_entries) {
+        kh_destroy(mapping_entry, mapping_entries);
+        mapping_entries = NULL;
+    }
+    if (envmap) {
+        rbtree_delete(envmap);
+        envmap = NULL;
+    }
+    old_entryname[0] = '\0';
+}
+
+
+// Initialize box64env to built-in defaults without reading the host environment
+// or rc files. Used by the embedded weft engine for configuration isolation.
+void weft_load_env_defaults(void)
+{
+    memset(&box64env, 0, sizeof(box64env));
+#define INTEGER(NAME, name, default, min, max, wine, dynacache) box64env.name = default;
+#define INTEGER64(NAME, name, default, wine, dynacache)         box64env.name = default;
+#define BOOLEAN(NAME, name, default, wine, dynacache)           box64env.name = default;
+#define ADDRESS(NAME, name, wine, dynacache)                    box64env.name = 0;
+#define STRING(NAME, name, wine, dynacache)                     box64env.name = NULL;
+    ENVSUPER()
+#undef INTEGER
+#undef INTEGER64
+#undef BOOLEAN
+#undef ADDRESS
+#undef STRING
+    applyCustomRules();
+}

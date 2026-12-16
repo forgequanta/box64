@@ -3601,6 +3601,9 @@ void fini_custommem_helper(box64context_t *ctx)
     for(int i=0; i<n_blocks; ++i)
         InternalMunmap(p_blocks[i].block, p_blocks[i].size);
     box_free(p_blocks);
+    p_blocks = NULL;
+    n_blocks = 0;
+    c_blocks = 0;
     last_block_index = -1;
     last_block_index_map64 = -1;
     last_block_index_map128 = -1;

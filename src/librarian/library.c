@@ -848,6 +848,23 @@ elfheader_t* GetElf(library_t* lib)
     return lib->e.elf;
 }
 
+#ifdef WEFT_ENGINE
+// In the embedded weft-engine build all my_* wrappers are hidden from the
+// dynamic symbol table, so resolve them through a linker-generated table
+// instead of dlsym(my_context->box64lib, "my_...").
+extern void* weft_engine_lookup_my_symbol(const char* name);
+static void* weft_resolve_my_symbol(const char* name)
+{
+    void* symbol = weft_engine_lookup_my_symbol(name);
+    if(!symbol)
+        symbol = dlsym(my_context->box64lib, name);
+    return symbol;
+}
+#define WEFT_DLSYM_MY(name) weft_resolve_my_symbol(name)
+#else
+#define WEFT_DLSYM_MY(name) dlsym(my_context->box64lib, name)
+#endif
+
 static int getSymbolInDataMaps(library_t*lib, const char* name, int noweak, uintptr_t *addr, uintptr_t *size, int* weak)
 {
     void* symbol;
@@ -907,7 +924,7 @@ static int getSymbolInDataMaps(library_t*lib, const char* name, int noweak, uint
         #ifdef STATICBUILD
         symbol = (void*)kh_value(lib->w.mydatamap, k).addr;
         #else
-        symbol = dlsym(my_context->box64lib, buff);
+        symbol = WEFT_DLSYM_MY(buff);
         #endif
         if(!symbol)
             printf_log(LOG_NONE, "Warning, data %s not found\n", buff);
@@ -943,7 +960,7 @@ static int getSymbolInSymbolMaps(library_t*lib, const char* name, int noweak, ui
             #ifdef STATICBUILD
             symbol = (void*)s->addr;
             #else
-            symbol = dlsym(my_context->box64lib, buff);
+            symbol = WEFT_DLSYM_MY(buff);
             #endif
             if(!symbol) {
                 printf_log(LOG_NONE, "Warning, function %s not found\n", buff);
@@ -977,7 +994,7 @@ static int getSymbolInSymbolMaps(library_t*lib, const char* name, int noweak, ui
             #ifdef STATICBUILD
             symbol = (void*)s->addr;
             #else
-            symbol = dlsym(my_context->box64lib, buff);
+            symbol = WEFT_DLSYM_MY(buff);
             #endif
             if(!symbol) {
                 printf_log(LOG_NONE, "Warning, function %s not found\n", buff);
@@ -1042,7 +1059,7 @@ static int getSymbolInSymbolMaps(library_t*lib, const char* name, int noweak, ui
                 #ifdef STATICBUILD
                 symbol = (void*)s->addr;
                 #else
-                symbol = dlsym(my_context->box64lib, buff);
+                symbol = WEFT_DLSYM_MY(buff);
                 #endif
                 if(!symbol) {
                     printf_log(LOG_NONE, "Warning, function %s not found\n", buff);
@@ -1110,11 +1127,19 @@ static int getSymbolInSymbolMaps(library_t*lib, const char* name, int noweak, ui
                 #ifdef STATICBUILD
                 symbol = (void*)s->addr;
                 #else
-                symbol = dlsym(lib->w.lib, kh_value(lib->w.symbol2map, k).name);
-                if(!symbol)
-                    symbol = dlsym(RTLD_DEFAULT, kh_value(lib->w.symbol2map, k).name);    // search globaly maybe
-                if(!symbol)
-                    symbol = GetNativeSymbolUnversioned(lib->w.lib, kh_value(lib->w.symbol2map, k).name);
+                #ifdef WEFT_ENGINE
+                const char* sym2name = kh_value(lib->w.symbol2map, k).name;
+                if(sym2name && (!strncmp(sym2name, "my_", 3) || !strncmp(sym2name, "my32_", 5)))
+                    symbol = weft_resolve_my_symbol(sym2name);
+                else
+                #endif
+                {
+                    symbol = dlsym(lib->w.lib, kh_value(lib->w.symbol2map, k).name);
+                    if(!symbol)
+                        symbol = dlsym(RTLD_DEFAULT, kh_value(lib->w.symbol2map, k).name);    // search globaly maybe
+                    if(!symbol)
+                        symbol = GetNativeSymbolUnversioned(lib->w.lib, kh_value(lib->w.symbol2map, k).name);
+                }
                 #endif
                 if(!symbol) {
                     printf_dump(LOG_INFO, "Warning, function %s not found in lib %s\n", kh_value(lib->w.symbol2map, k).name, lib->name);

@@ -15,11 +15,13 @@
 #endif
 
 #ifndef _WIN32
+static int weft_no_env_side_effects = 0;
+
 static void readCpuinfo(sysinfo_t* info)
 {
     memset(info, 0, sizeof(sysinfo_t));
 
-    if (getenv("BOX64_SYSINFO_CACHED")) {
+    if (!weft_no_env_side_effects && getenv("BOX64_SYSINFO_CACHED")) {
         // in case it's the x86_64 lscpu, prevent infinite loop
         if (getenv("BOX64_SYSINFO_NCPU"))
             info->ncpu = (uint64_t)strtol(getenv("BOX64_SYSINFO_NCPU"), NULL, 10);
@@ -188,13 +190,15 @@ fallback:
         info->bogomips = info->frequency;
     }
 
-    char str[64];
-    sprintf(str, "%d", (info->ncpu) ? (int)info->ncpu : 1);
-    setenv("BOX64_SYSINFO_NCPU", str, 1);
-    setenv("BOX64_SYSINFO_CPUNAME", info->cpuname, 1);
-    sprintf(str, "%" PRIu64, info->frequency);
-    setenv("BOX64_SYSINFO_FREQUENCY", str, 1);
-    setenv("BOX64_SYSINFO_CACHED", "1", 1);
+    if (!weft_no_env_side_effects) {
+        char str[64];
+        sprintf(str, "%d", (info->ncpu) ? (int)info->ncpu : 1);
+        setenv("BOX64_SYSINFO_NCPU", str, 1);
+        setenv("BOX64_SYSINFO_CPUNAME", info->cpuname, 1);
+        sprintf(str, "%" PRIu64, info->frequency);
+        setenv("BOX64_SYSINFO_FREQUENCY", str, 1);
+        setenv("BOX64_SYSINFO_CACHED", "1", 1);
+    }
     return;
 }
 #endif
@@ -245,6 +249,14 @@ void InitializeSystemInfo(void)
     }
     if(box64env.skipcpu)
         cpumask_apply(box64env.skipcpu, box64env.maxcpu);
+}
+
+void weft_initialize_system_info(void)
+{
+    int old = weft_no_env_side_effects;
+    weft_no_env_side_effects = 1;
+    InitializeSystemInfo();
+    weft_no_env_side_effects = old;
 }
 
 uint32_t helper_getcpu(x64emu_t* emu)

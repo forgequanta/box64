@@ -32,11 +32,13 @@
 #include "box32.h"
 #endif
 
+static int helpers_inited = 0;
+static int helpers_finied = 0;
+
 EXPORTDYN
 void initAllHelpers(box64context_t* context)
 {
-    static int inited = 0;
-    if(inited)
+    if(helpers_inited)
         return;
     my_context = context;
     #ifdef BOX32
@@ -45,14 +47,13 @@ void initAllHelpers(box64context_t* context)
     init_pthread_helper();
     init_bridge_helper();
     init_signal_helper(context);
-    inited = 1;
+    helpers_inited = 1;
 }
 
 EXPORTDYN
 void finiAllHelpers(box64context_t* context)
 {
-    static int finied = 0;
-    if(finied)
+    if(helpers_finied)
         return;
     fini_pthread_helper(context);
     fini_signal_helper();
@@ -61,7 +62,16 @@ void finiAllHelpers(box64context_t* context)
     fini_hash_helper();
     #endif
     fini_custommem_helper(context);
-    finied = 1;
+    helpers_finied = 1;
+}
+
+// Allow an embedded engine to tear down and recreate the box64 context in the
+// same process (task 2.2 cleanup/re-init support).
+EXPORTDYN
+void weft_reset_all_helpers(void)
+{
+    helpers_inited = 0;
+    helpers_finied = 0;
 }
 
 /// maxval not inclusive
