@@ -1219,7 +1219,14 @@ void EXPORT my___cxa_finalize(x64emu_t* emu, void* p)
 }
 int EXPORT my_atexit(x64emu_t* emu, void *p)
 {
-    AddCleanup(emu, p);
+    // Associate the callback with the DSO containing it so RunElfFini(CallCleanup)
+    // can run DSO-registered atexit handlers on dlclose, while CallAllCleanup
+    // also walks per-ELF cleanup lists for process exit.
+    elfheader_t* h = my_context ? FindElfAddress(my_context, (uintptr_t)p) : NULL;
+    if(h)
+        AddCleanup1Arg(emu, p, NULL, h);
+    else
+        AddCleanup(emu, p);
     return 0;
 }
 int EXPORT my_at_quick_exit(x64emu_t* emu, void *p)

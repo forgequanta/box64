@@ -21,12 +21,23 @@
 #include "elfs/elfloader_private.h"
 #include "mydlfcn.h"
 
+#ifndef RTLD_NOLOAD
+#define RTLD_NOLOAD 0x00004
+#endif
+#ifndef RTLD_NODELETE
+#define RTLD_NODELETE 0x01000
+#endif
+#ifndef RTLD_DI_LINKMAP
+#define RTLD_DI_LINKMAP 2
+#endif
+
 typedef struct dllib_s {
     library_t*  lib;
     int         count;
     int         dlopened;
     int         is_self;
     int         full;
+    int         nodelete;
     void*       handle;
 } dllib_t;
 
@@ -148,11 +159,21 @@ void RemoveDlopen(library_t** lib, size_t idx)
         dl->dllibs[idx].count = 0;
         dl->dllibs[idx].dlopened = 0;
         dl->dllibs[idx].full = 0;
+        dl->dllibs[idx].nodelete = 0;
     }
 }
 
 extern int box64_zoom;
 void setupTraceMapLib(lib_t* maplib);
+static void weft_dllib_mark_nodelete(dllib_t* d, x64emu_t* emu)
+{
+    if(!d || !d->lib || d->nodelete)
+        return;
+    d->nodelete = 1;
+    // Permanent pin: keeps the library mapped after all public handles close.
+    IncRefCount(d->lib, emu);
+}
+
 // Implementation
 static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
 {
@@ -209,14 +230,17 @@ static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
         // check if already dlopened...
         for (size_t i=MIN_NLIB; i<dl->lib_sz; ++i) {
             if(dl->dllibs[i].full && IsSameLib(dl->dllibs[i].lib, rfilename)) {
-                if(flag&0x4) {   // don't re-open in RTLD_NOLOAD mode
-                    if(dl->dllibs[i].count==0 && dl->dllibs[i].dlopened) {
+                if(flag&RTLD_NOLOAD) {   // don't re-open in RTLD_NOLOAD mode
+                    if(!dl->dllibs[i].nodelete && dl->dllibs[i].count==0 && dl->dllibs[i].dlopened) {
                         printf_dlsym(LOG_DEBUG, " => not present anymore\n");
+                        SET_ERROR("Cannot dlopen(\"%s\"/%p, %X) (not loaded)\n", rfilename, filename, flag);
                         return NULL;    // don't re-open in RTLD_NOLOAD mode
                     }
                 }
                 IncRefCount(dl->dllibs[i].lib, emu);
                 ++dl->dllibs[i].count;
+                if(flag&RTLD_NODELETE)
+                    weft_dllib_mark_nodelete(&dl->dllibs[i], emu);
                 if(!is_local && isLibLocal(dl->dllibs[i].lib))
                     promoteLocalLibGlobal(dl->dllibs[i].lib);
                 printf_dlsym(LOG_DEBUG, "dlopen: Recycling %s/%p count=%ld (dlopened=%ld, elf_index=%d)\n", rfilename, dl->dllibs[i].handle, dl->dllibs[i].count, dl->dllibs[i].dlopened, GetElfIndex(dl->dllibs[i].lib));
@@ -224,7 +248,7 @@ static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
             }
         }
         lib = GetLibInternal(rfilename);
-        if(flag&0x4) {   //RTLD_NOLOAD is just a "check" if lib is already loaded
+        if(flag&RTLD_NOLOAD) {   //RTLD_NOLOAD is just a "check" if lib is already loaded
             if(lib) {
                 if(dl->lib_sz == dl->lib_cap) {
                     dl->lib_cap += 4;
@@ -241,6 +265,8 @@ static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
                 dl->dllibs[idx].is_self = lib?0:1;
                 dl->dllibs[idx].full = 1;
                 IncRefCount(dl->dllibs[idx].lib, emu);
+                if(flag&RTLD_NODELETE)
+                    weft_dllib_mark_nodelete(&dl->dllibs[idx], emu);
                 SetDlOpenIdx(lib, idx);
                 refreshTLSData(emu);
                 void* handle = dl_set_handle(dl, idx);
@@ -249,6 +275,7 @@ static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
 
             }
             printf_dlsym(LOG_DEBUG, " => not present\n");
+            SET_ERROR("Cannot dlopen(\"%s\"/%p, %X) (not loaded)\n", rfilename, filename, flag);
             return NULL;
         }
         dlopened = (lib==NULL);
@@ -278,9 +305,10 @@ static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
             my_context->deferredInitCap = old_deferredInitCap;
             return NULL;
         }
+        library_t* loaded_lib = tmp->libs[0];
         setupTraceMapLib(tmp->libs[0]->maplib);
         free_neededlib(tmp);
-        lib = GetLibInternal(rfilename);
+        lib = loaded_lib ? loaded_lib : GetLibInternal(rfilename);
         refreshTLSData(emu);
         RunDeferredElfInit(emu);
         my_context->deferredInit = old_deferredInit;
@@ -313,6 +341,9 @@ static void* my_dlopen_internal(x64emu_t* emu, void *filename, int flag)
     dl->dllibs[idx].dlopened = dlopened;
     dl->dllibs[idx].is_self = lib?0:1;
     dl->dllibs[idx].full = 1;
+    dl->dllibs[idx].nodelete = 0;
+    if(filename && lib && (flag&RTLD_NODELETE))
+        weft_dllib_mark_nodelete(&dl->dllibs[idx], emu);
     SetDlOpenIdx(lib, idx);
     void* handle = dl_set_handle(dl, idx);
     printf_dlsym(LOG_DEBUG, "dlopen: New handle %p (%s), dlopened=%ld\n", handle, (char*)filename, dlopened);
@@ -543,7 +574,8 @@ static int my_dlclose_internal(x64emu_t* emu, void *handle)
     }
     --dl->dllibs[nlib].count;
     elfheader_t* h = GetElf(dl->dllibs[nlib].lib);
-    if((h && !h->gnuunique) || !h || actualy_closing)
+    int nodelete = dl->dllibs[nlib].nodelete;
+    if(nodelete || (h && !h->gnuunique) || !h || actualy_closing)
         DecRefCount(&dl->dllibs[nlib].lib, emu);
     refreshTLSData(emu);
     return 0;
@@ -609,9 +641,14 @@ static int my_dlinfo_internal(x64emu_t* emu, void* handle, int request, void* in
         return -1;
     }
     library_t *lib = dl->dllibs[nlib].lib;
+    if(!info) {
+        SET_ERROR("dlinfo: NULL output pointer for request %d\n", request);
+        printf_dlsym(LOG_DEBUG, "dlinfo: %s\n", dl->last_msg);
+        return -1;
+    }
     //elfheader_t *h = (GetElfIndex(lib)>-1)?my_context->elfs[GetElfIndex(lib)]:NULL;
     switch(request) {
-        case 2: // RTLD_DI_LINKMAP
+        case RTLD_DI_LINKMAP:
             {
                 *(linkmap_t**)info = getLinkMapLib(lib);
             }
@@ -660,16 +697,26 @@ EXPORT int my__dl_find_object(x64emu_t* emu, void* addr, my_dl_find_object_t* re
 
 void closeAllDLOpened()
 {
-    dlprivate_t *dl = my_context->dlprivate;
+    dlprivate_t *dl = my_context ? my_context->dlprivate : NULL;
+    int old_closing = actualy_closing;
     actualy_closing = 1;
     if(dl) {
         x64emu_t* emu = thread_get_emu();
+        // Release permanent NODELETE pins so context teardown can unload all
+        // remaining libraries; their handles are still closed below.
+        for(size_t i=MIN_NLIB; i<dl->lib_sz; ++i) {
+            if(!dl->dllibs[i].full || !dl->dllibs[i].lib || !dl->dllibs[i].nodelete)
+                continue;
+            dl->dllibs[i].nodelete = 0;
+            DecRefCount(&dl->dllibs[i].lib, emu);
+        }
         for(size_t i=0; i<dl->lib_sz; ++i)
-            while(dl->dllibs[i].count) {
-                printf_log(LOG_DEBUG, "  closing %s\n", dl->dllibs[i].lib->name);
+            while(dl->dllibs[i].full && dl->dllibs[i].count) {
+                printf_log(LOG_DEBUG, "  closing %s\n", dl->dllibs[i].lib ? dl->dllibs[i].lib->name : "???");
                 my_dlclose(emu, (void*)(i+1));
             }
     }
+    actualy_closing = old_closing;
 }
 
 void finiPendingDLOpenedNoUnload(x64emu_t* emu)

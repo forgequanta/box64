@@ -121,6 +121,13 @@ void CallAllCleanup(x64emu_t *emu)
 {
     if (!my_context || !emu)
         return;
+    // Run per-ELF cleanup lists (__cxa_atexit/atexit associated with a DSO)
+    // in reverse load order, then the context-wide fallback list.
+    for (int i = my_context->elfsize - 1; i >= 0; --i) {
+        elfheader_t* h = my_context->elfs ? my_context->elfs[i] : NULL;
+        if (h && h->clean_sz > 0)
+            CallCleanup(emu, h);
+    }
     printf_log(LOG_DEBUG, "Calling atexit registered functions\n");
     for (;;) {
         cleanup_t cleanup;
