@@ -227,6 +227,13 @@ void addInst(instsize_t* insts, size_t* size, int x64_size, int native_size)
 
 static kh_table64_t* khtable64 = NULL;
 
+void reset_dynarec_native_caches(void)
+{
+    khnextset = NULL;
+    khjumpaddr = NULL;
+    khtable64 = NULL;
+}
+
 int isTable64(dynarec_native_t *dyn, uint64_t val)
 {
     if(!khtable64)

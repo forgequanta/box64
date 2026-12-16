@@ -145,6 +145,10 @@ int isGuestHeap(uintptr_t addr);
 int getMAllocated(uintptr_t addr);
 int memExist(uintptr_t addr);
 
+/* Embedded Weft guest-memory boundary helpers (task 6.4b). */
+int guestmem_guest_mmap_fixed_allowed(uintptr_t addr, size_t len);
+int guestmem_guest_memory_allowed(uintptr_t addr, size_t len);
+
 int guest_brk_is_active(void);
 int guest_brk_set(uintptr_t addr, uintptr_t* ret);
 uintptr_t guest_syscall_brk(uintptr_t addr);

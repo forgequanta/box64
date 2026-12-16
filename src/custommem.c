@@ -3076,6 +3076,140 @@ int isGuestHeap(uintptr_t addr)
     return (f & MEM_GUEST_BIT) || (f == MEM_MMAP);
 }
 
+/* ---- Embedded Weft guest-memory boundary helpers (task 6.4b) ---- */
+
+static int guestmem_flag_is_guest(uint32_t flag)
+{
+    return flag == MEM_MMAP || flag == MEM_GUEST_FLAG ||
+           flag == MEM_STACK || flag == MEM_ELF;
+}
+
+static int guestmem_window_contains(uintptr_t start, uintptr_t end)
+{
+    if(end <= start)
+        return 0;
+    if(start >= 0x10000ULL && end <= 0x100000000ULL)
+        return 1;
+    if(box64_is32bits || box64_isAddressSpace32)
+        return 0;
+    if(have48bits)
+        return start >= 0x7fff00000000ULL && end <= 0x800000000000ULL;
+    return start >= 0x3f00000000ULL && end <= 0x8000000000ULL;
+}
+
+static int guestmem_proc_range_mapped(uintptr_t start, uintptr_t end)
+{
+    FILE* f = fopen("/proc/self/maps", "r");
+    char line[512];
+    if(!f)
+        return 1;   // conservative: cannot prove range is unmapped
+    while(fgets(line, sizeof(line), f)) {
+        unsigned long long s = 0, e = 0;
+        if(sscanf(line, "%llx-%llx", &s, &e) == 2) {
+            if((uintptr_t)s < end && (uintptr_t)e > start) {
+                fclose(f);
+                return 1;
+            }
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+static int guestmem_align_range(uintptr_t addr, size_t len,
+                                uintptr_t* out_start, uintptr_t* out_end)
+{
+    uintptr_t page = box64_pagesize ? box64_pagesize : 4096;
+    uintptr_t end;
+    if(!len || len > (size_t)(UINTPTR_MAX - addr))
+        return 0;
+    end = addr + len;
+    if(end > UINTPTR_MAX - (page - 1))
+        return 0;
+    *out_start = addr & ~(page - 1);
+    *out_end = (end + page - 1) & ~(page - 1);
+    return *out_end > *out_start;
+}
+
+static void guestmem_scan_range(uintptr_t start, uintptr_t end,
+                                int* has_guest, int* has_host,
+                                uintptr_t* guest_covered, int* unmapped_out)
+{
+    uintptr_t cur = start;
+    *has_guest = 0;
+    *has_host = 0;
+    *guest_covered = 0;
+    *unmapped_out = 0;
+    while(cur < end) {
+        uint32_t val = 0;
+        uintptr_t bend = 0;
+        int inside = 0;
+        LOCK_PROT_READ();
+        if(mapallmem)
+            inside = rb_get_end(mapallmem, cur, &val, &bend);
+        UNLOCK_PROT_READ();
+        if(!inside || !val) {
+            if(bend == 0 || bend <= cur || bend > end)
+                bend = end;
+            if(bend <= cur)
+                bend = cur + 1;
+            if(guestmem_proc_range_mapped(cur, bend))
+                *has_host = 1;
+            else if(!guestmem_window_contains(cur, bend))
+                *unmapped_out = 1;
+        } else {
+            if(bend > end)
+                bend = end;
+            if(bend <= cur)
+                bend = cur + 1;
+            if(guestmem_flag_is_guest(val)) {
+                *has_guest = 1;
+                *guest_covered += (bend - cur);
+            } else {
+                /* MEM_EXTERNAL / MEM_BOX / MEM_RESERVED / MEM_ALLOCATED and
+                 * unknown flags are host-owned from the guest's viewpoint. */
+                *has_host = 1;
+            }
+        }
+        cur = bend;
+    }
+}
+
+int guestmem_guest_mmap_fixed_allowed(uintptr_t addr, size_t len)
+{
+    uintptr_t start, end, span_len;
+    int has_guest = 0, has_host = 0, unmapped_out = 0;
+    uintptr_t guest_covered = 0;
+    if(!guestmem_align_range(addr, len, &start, &end))
+        return 0;
+    guestmem_scan_range(start, end, &has_guest, &has_host, &guest_covered,
+                        &unmapped_out);
+    if(has_host)
+        return 0;
+    span_len = end - start;
+    if(has_guest && guest_covered >= span_len)
+        return 1;
+    if(unmapped_out)
+        return 0;
+    return guestmem_window_contains(start, end);
+}
+
+int guestmem_guest_memory_allowed(uintptr_t addr, size_t len)
+{
+    uintptr_t start, end;
+    int has_guest = 0, has_host = 0, unmapped_out = 0;
+    uintptr_t guest_covered = 0;
+    if(!guestmem_align_range(addr, len, &start, &end))
+        return 0;
+    guestmem_scan_range(start, end, &has_guest, &has_host, &guest_covered,
+                        &unmapped_out);
+    if(has_host || unmapped_out)
+        return 0;
+    if(has_guest)
+        return 1;
+    return guestmem_window_contains(start, end);
+}
+
 int getMAllocated(uintptr_t addr)
 {
     return (rb_get(mapallmem, addr)&MEM_ALLOCATED);

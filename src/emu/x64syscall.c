@@ -552,12 +552,15 @@ void log_raw_clone(const char* where, uint64_t flags)
         printf_log(LOG_INFO, "clone(%s): process-creating clone not done with fork(), flags=0x%lx\n", where, (unsigned long)flags);
 }
 
+extern void updateGlibcTidCache(void);
+
 static long fork_like_clone(x64emu_t* emu, uint64_t flags, uintptr_t stack, int* ptid, int* ctid, void* tls)
 {
     pid_t pid = fork();
     if(pid < 0)
         return -1;
     if(!pid) {
+        updateGlibcTidCache();
         if((flags & CLONE_CHILD_SETTID) && ctid)
             *ctid = syscall(__NR_gettid);
         if(flags & CLONE_CHILD_CLEARTID)

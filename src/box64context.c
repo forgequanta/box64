@@ -146,8 +146,16 @@ void init_mutexes(box64context_t* context)
 
 static void atfork_child_box64context(void)
 {
+    // The embedded engine may have been cleaned up after this callback was
+    // registered; a host fork with no active box64 context is a no-op.
+    if(!my_context)
+        return;
     // (re)init mutex if it was lock before the fork
     init_mutexes(my_context);
+    {
+        extern void weft_thread_reset_after_fork(void);
+        weft_thread_reset_after_fork();
+    }
     #ifdef DYNAREC
     // Cancel FillBlock if needed
     void CancelBlock64(int need_lock);
@@ -389,6 +397,9 @@ void FreeBox64Context(box64context_t** context)
 
     for(int i=0; i<MAX_SIGNAL; ++i)
         if(ctx->signals[i]!=0 && ctx->signals[i]!=1) {
+            if (weft_signal_helper_is_embedded() &&
+                (i == SIGSEGV || i == SIGBUS || i == SIGILL || i == SIGABRT))
+                continue;   // embedded signal helper restores saved host handlers
             signal(i, SIG_DFL);
         }
 

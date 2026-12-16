@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <pthread.h>
 #include <signal.h>
+#include <dlfcn.h>
 #ifdef USE_BACKTRACE
 #include <execinfo.h>
 #endif
@@ -897,15 +898,188 @@ static pthread_mutex_t mutex_dynarec_prot = PTHREAD_MUTEX_INITIALIZER;
 extern int box64_quit;
 extern int box64_exit_code;
 
-static void my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucntx);
+/* ----------------- embedded Weft engine signal coexistence ----------------- */
+static int weft_embed_active = 0;
+static int weft_embed_host_dispatch = 0;
+static int weft_embed_installed = 0;
+static void* weft_embed_engine_base = NULL;
+static struct sigaction weft_embed_saved[4];
+static int weft_embed_saved_valid[4];
+static const int weft_embed_sig_table[4] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT };
+
+static int weft_embed_sig_index(int native_sig)
+{
+    for (int i = 0; i < 4; ++i)
+        if (weft_embed_sig_table[i] == native_sig)
+            return i;
+    return -1;
+}
+
+void weft_signal_helper_configure(int embedded, int host_dispatch)
+{
+    weft_embed_active = embedded ? 1 : 0;
+    weft_embed_host_dispatch = host_dispatch ? 1 : 0;
+    if (!weft_embed_active) {
+        weft_embed_installed = 0;
+        weft_embed_engine_base = NULL;
+        for (int i = 0; i < 4; ++i)
+            weft_embed_saved_valid[i] = 0;
+        return;
+    }
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    if (dladdr((void*)&weft_signal_helper_configure, &dli))
+        weft_embed_engine_base = dli.dli_fbase;
+}
+
+int weft_signal_helper_is_embedded(void)
+{
+    return weft_embed_active;
+}
+
+static int weft_embedded_guest_context(int native_sig, siginfo_t* info, void* ucntx)
+{
+    (void)info;
+    if (!weft_embed_active || !my_context || !ucntx)
+        return 0;
+#ifdef DYNAREC
+    {
+        ucontext_t* p = (ucontext_t*)ucntx;
+        void* pc = (void*)CONTEXT_PC(p);
+        if (pc && FindDynablockFromNativeAddress(pc))
+            return 1;
+    }
+#endif
+    if (!thread_get_emu_no_create())
+        return 0;
+    {
+        ucontext_t* p = (ucontext_t*)ucntx;
+        void* pc = (void*)CONTEXT_PC(p);
+        if (!pc)
+            return 0;
+        if (FindElfAddress(my_context, (uintptr_t)pc))
+            return 1;
+        Dl_info dli;
+        memset(&dli, 0, sizeof(dli));
+        if (dladdr(pc, &dli) && dli.dli_fbase && weft_embed_engine_base &&
+            dli.dli_fbase == weft_embed_engine_base)
+            return 1;
+    }
+    return 0;
+}
+
+void weft_signal_chain_host(int native_sig, siginfo_t* info, void* ucntx)
+{
+    int idx = weft_embed_sig_index(native_sig);
+    if (idx >= 0 && weft_embed_saved_valid[idx]) {
+        struct sigaction saved = weft_embed_saved[idx];
+        if (saved.sa_flags & SA_RESETHAND) {
+            struct sigaction defact;
+            memset(&defact, 0, sizeof(defact));
+            defact.sa_handler = SIG_DFL;
+            sigemptyset(&defact.sa_mask);
+            sigaction(native_sig, &defact, NULL);
+        }
+        if (saved.sa_flags & SA_SIGINFO) {
+            if (saved.sa_sigaction == NULL ||
+                (void*)saved.sa_sigaction == (void*)SIG_DFL)
+                goto weft_chain_default;
+            if ((void*)saved.sa_sigaction == (void*)SIG_IGN)
+                return;
+            saved.sa_sigaction(native_sig, info, ucntx);
+            return;
+        }
+        if (saved.sa_handler == SIG_IGN)
+            return;
+        if (saved.sa_handler == SIG_DFL || saved.sa_handler == NULL)
+            goto weft_chain_default;
+        saved.sa_handler(native_sig);
+        return;
+    }
+weft_chain_default:
+    {
+        struct sigaction defact;
+        memset(&defact, 0, sizeof(defact));
+        defact.sa_handler = SIG_DFL;
+        sigemptyset(&defact.sa_mask);
+        sigaction(native_sig, &defact, NULL);
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, native_sig);
+        sigprocmask(SIG_UNBLOCK, &set, NULL);
+        raise(native_sig);
+    }
+}
+
+void weft_signal_log_diag(int32_t sig, x64emu_t* emu, siginfo_t* info,
+                          void* native_pc, uintptr_t x64pc, void* addr, void* db)
+{
+    (void)emu;
+    (void)db;
+    if (!my_context)
+        return;
+    elfheader_t* elf = FindElfAddress(my_context, x64pc);
+    const char* elfname = elf ? ElfName(elf) : "?";
+    const char* elfpath = elf ? ElfPath(elf) : NULL;
+    const char* sym = "?";
+    signal_jmpbuf_active = 1;
+    if (sigsetjmp(SIG_JMPBUF, 1))
+        sym = "?";
+    else
+        sym = getAddrFunctionName(x64pc);
+    signal_jmpbuf_active = 0;
+    unsigned long long offset = 0;
+    if (elf && GetBaseAddress(elf))
+        offset = (unsigned long long)(x64pc - (uintptr_t)GetBaseAddress(elf));
+    const char* signame = (sig == X64_SIGSEGV) ? "SIGSEGV" :
+                          (sig == X64_SIGBUS) ? "SIGBUS" :
+                          (sig == X64_SIGILL) ? "SIGILL" :
+                          (sig == X64_SIGABRT) ? "SIGABRT" : "SIGNAL";
+    printf_log(LOG_NONE,
+               "weft-engine: guest fatal signal %s(%d) guest_pc=0x%llx "
+               "offset=0x%llx addr=%p elf=%s path=%s symbol=%s native_pc=%p\n",
+               signame, (int)sig, (unsigned long long)x64pc, offset,
+               addr ? addr : (info ? info->si_addr : NULL),
+               elfname ? elfname : "?",
+               elfpath ? elfpath : (elfname ? elfname : "?"),
+               sym ? sym : "?", native_pc);
+}
+
+static int my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucntx, int embedded_return);
 void my_box64signalhandler(int32_t sig, siginfo_t* info, void * ucntx)
 {
     int olderr = errno;
-    my_box64signalhandler_impl(sig, info, ucntx);
+    int native_sig = sig;
+    if (weft_embed_active && !weft_embed_host_dispatch) {
+        if (!weft_embedded_guest_context(native_sig, info, ucntx)) {
+            weft_signal_chain_host(native_sig, info, ucntx);
+        } else {
+            int handled = my_box64signalhandler_impl(native_sig, info, ucntx, 1);
+            if (!handled)
+                weft_signal_chain_host(native_sig, info, ucntx);
+        }
+        errno = olderr;
+        return;
+    }
+    if (weft_embed_active && weft_embed_host_dispatch) {
+        weft_signal_chain_host(native_sig, info, ucntx);
+        errno = olderr;
+        return;
+    }
+    my_box64signalhandler_impl(sig, info, ucntx, 0);
     errno = olderr;
 }
-static void my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucntx)
+int weft_signal_handle_guest_signal(int native_sig, siginfo_t* info, void* ucntx)
 {
+    if (!weft_embed_active || !info || !ucntx)
+        return 0;
+    if (!weft_embedded_guest_context(native_sig, info, ucntx))
+        return 0;
+    return my_box64signalhandler_impl(native_sig, info, ucntx, 1);
+}
+static int my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucntx, int embedded_return)
+{
+    int native_sig = sig;
     sig = signal_to_x64(sig);
     // sig==X64_SIGSEGV || sig==X64_SIGBUS || sig==X64_SIGILL || sig==X64_SIGABRT here!
     int log_minimum = (BOX64ENV(showsegv))?LOG_NONE:((((sig==X64_SIGSEGV) || (sig==X64_SIGILL)) && my_context->is_sigaction[sig])?LOG_DEBUG:LOG_INFO);
@@ -985,7 +1159,7 @@ static void my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucnt
                         printf_log(LOG_INFO, "Special unaligned case fixed @%p, opcode=%08x(%s) (addr=%p)\n", pc, *(uint32_t*)pc, PRINT_OPCODE(*(uint32_t*)pc, (uintptr_t)pc), addr);
                 }
             }
-            return;
+            return 1;
         }
     }
     #ifdef ARCH_NOP
@@ -1027,7 +1201,7 @@ static void my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucnt
                         }
                         protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
                     }
-                    return;
+                    return 1;
                 } else {
                     // dynablock got dirty! need to get out of it!!!
                     copyUCTXreg2Emu(emu, p, db, x64pc);
@@ -1042,7 +1216,7 @@ static void my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucnt
                     // use "3" to regen a dynablock at current pc (else it will first do an interp run)
                     dynablock_leave_runtime(db);
                     copyEmu2USignalCTXreg(p, emu, native_epilog);
-                    return;
+                    return 1;
                 }
             }
 else dynarec_log(LOG_INFO, "SIGILL at %p/%p for Dynablock (%p, x64addr=%p) with %d callrets info, but not a callret offset\n", pc, addr, db, db->x64_addr, db->callret_size);
@@ -1101,7 +1275,7 @@ else dynarec_log(LOG_INFO, "SIGILL at %p/%p for Dynablock (%p, x64addr=%p) with 
             // will restore unblocked Signal flags too
             dynablock_leave_runtime(db);
             copyEmu2USignalCTXreg(p, emu, native_epilog);
-            return;
+            return 1;
         }
         // done
         if((prot&PROT_WRITE)/*|| (prot&PROT_DYNAREC)*/) {
@@ -1117,7 +1291,7 @@ else dynarec_log(LOG_INFO, "SIGILL at %p/%p for Dynablock (%p, x64addr=%p) with 
             // if there is no write permission, don't return and continue to program signal handling
             unlock_signal();
             relockMutex(Locks);
-            return;
+            return 1;
         }
         unlock_signal();
     } else if ((sig==X64_SIGSEGV) && (addr) && (info->si_code == SEGV_ACCERR) && ((prot&(PROT_READ|PROT_WRITE))==(PROT_READ|PROT_WRITE))) {
@@ -1146,7 +1320,7 @@ else dynarec_log(LOG_INFO, "SIGILL at %p/%p for Dynablock (%p, x64addr=%p) with 
                 glitch_prot = prot;
                 relockMutex(Locks);
                 unlock_signal();
-                return; // try again
+                return 1; // try again
             }
 dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %p for %p, db=%p, prot=0x%x\n", tid, pc, addr, db, prot);
             glitch_pc = NULL;
@@ -1154,7 +1328,7 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
             glitch_prot = 0;
             relockMutex(Locks);
             unlock_signal();
-            return; // try again
+            return 1; // try again
     }
         if(addr && pc && ((prot&(PROT_READ|PROT_WRITE))==(PROT_READ|PROT_WRITE))) {
             static void* glitch2_pc = NULL;
@@ -1171,7 +1345,7 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
                 relockMutex(Locks);
                 sched_yield();  // give time to the other process
                 unlock_signal();
-                return; // try again
+                return 1; // try again
             }
             glitch2_pc = NULL;
             glitch2_addr = NULL;
@@ -1219,7 +1393,7 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
                 printf_log(/*LOG_DEBUG*/LOG_INFO, "%04d| Strange SIGSEGV with Access error on %p for %p with DynaBlock(s) in range, db=%p, Lock=0x%x)\n", tid, pc, addr, db, Locks);
                 refreshProtection((uintptr_t)addr);
                 relockMutex(Locks);
-                return;
+                return 1;
             }
         #endif
         printf_log(/*LOG_DEBUG*/LOG_INFO, "%04d| Strange SIGSEGV with Access error on %p for %p%s, db=%p, prot=0x%x (old_addr=%p, Lock=0x%x)\n", tid, pc, addr, mapped?" mapped":"", db, prot, (void*)old_addr, Locks);
@@ -1229,7 +1403,7 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
             refreshProtection(old_addr);
             relockMutex(Locks);
             sched_yield();  // give time to the other process
-            return; // that's probably just a multi-task glitch, like seen in terraria
+            return 1; // that's probably just a multi-task glitch, like seen in terraria
         }
         old_addr = 0;
     }
@@ -1430,12 +1604,15 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
     relockMutex(Locks);
     if(my_context->signals[sig] && my_context->signals[sig]!=1) {
         my_sigactionhandler_oldcode(emu, sig, my_context->is_sigaction[sig]?0:1, info, ucntx, &old_code, db, x64pc);
-        return;
+        return 1;
     }
-    // no handler
+    // no guest handler
+    if (embedded_return) {
+        weft_signal_log_diag(sig, emu, info, pc, x64pc, addr, db);
+        return 0;
+    }
     // set default and that's it, instruction will restart and default segfault handler will be called...
     if(my_context->signals[sig]!=1 || sig==X64_SIGSEGV || sig==X64_SIGILL || sig==X64_SIGFPE || sig==X64_SIGABRT) {
-        int native_sig = signal_from_x64(sig);
         signal(native_sig, (void*)my_context->signals[sig]);
         if(my_context->signals[sig] == (uintptr_t)SIG_DFL && info && info->si_code <= 0 && (sig==X64_SIGBUS || sig==X64_SIGSEGV || sig==X64_SIGILL || sig==X64_SIGFPE || sig==X64_SIGABRT)) {
             sigset_t set;
@@ -1445,6 +1622,7 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
             raise(native_sig);
         }
     }
+    return 1;
 }
 
 static void my_sigactionhandler_impl(int32_t sig, siginfo_t* info, void * ucntx);
@@ -2006,16 +2184,32 @@ void init_signal_helper(box64context_t* context)
     struct sigaction action = {0};
     action.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
     action.sa_sigaction = my_box64signalhandler;
-    sigaction(SIGSEGV, &action, NULL);
-    action.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
-    action.sa_sigaction = my_box64signalhandler;
-    sigaction(SIGBUS, &action, NULL);
-    action.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
-    action.sa_sigaction = my_box64signalhandler;
-    sigaction(SIGILL, &action, NULL);
-    action.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
-    action.sa_sigaction = my_box64signalhandler;
-    sigaction(SIGABRT, &action, NULL);
+    if (weft_embed_active) {
+        if (!weft_embed_host_dispatch) {
+            if (!weft_embed_installed) {
+                for (int i = 0; i < 4; ++i) {
+                    struct sigaction oldact;
+                    memset(&oldact, 0, sizeof(oldact));
+                    if (sigaction(weft_embed_sig_table[i], NULL, &oldact) == 0) {
+                        weft_embed_saved[i] = oldact;
+                        weft_embed_saved_valid[i] = 1;
+                    } else {
+                        memset(&weft_embed_saved[i], 0, sizeof(weft_embed_saved[i]));
+                        weft_embed_saved_valid[i] = 0;
+                    }
+                }
+            }
+            for (int i = 0; i < 4; ++i)
+                sigaction(weft_embed_sig_table[i], &action, NULL);
+            weft_embed_installed = 1;
+        }
+        // host_dispatch_signal=1: leave host handlers untouched.
+    } else {
+        sigaction(SIGSEGV, &action, NULL);
+        sigaction(SIGBUS, &action, NULL);
+        sigaction(SIGILL, &action, NULL);
+        sigaction(SIGABRT, &action, NULL);
+    }
 
     pthread_once(&sigstack_key_once, sigstack_key_alloc);
 #ifdef USE_SIGNAL_MUTEX
@@ -2026,6 +2220,31 @@ void init_signal_helper(box64context_t* context)
 
 void fini_signal_helper()
 {
+    if (weft_embed_active) {
+        if (weft_embed_installed && !weft_embed_host_dispatch) {
+            for (int i = 0; i < 4; ++i) {
+                int sig = weft_embed_sig_table[i];
+                if (weft_embed_saved_valid[i]) {
+                    struct sigaction cur;
+                    memset(&cur, 0, sizeof(cur));
+                    if (sigaction(sig, NULL, &cur) == 0 &&
+                        (cur.sa_flags & SA_SIGINFO) &&
+                        cur.sa_sigaction == my_box64signalhandler) {
+                        sigaction(sig, &weft_embed_saved[i], NULL);
+                    }
+                }
+                weft_embed_saved_valid[i] = 0;
+            }
+        } else {
+            for (int i = 0; i < 4; ++i)
+                weft_embed_saved_valid[i] = 0;
+        }
+        weft_embed_installed = 0;
+        weft_embed_active = 0;
+        weft_embed_host_dispatch = 0;
+        weft_embed_engine_base = NULL;
+        return;
+    }
     signal(SIGSEGV, SIG_DFL);
     signal(SIGBUS, SIG_DFL);
     signal(SIGILL, SIG_DFL);

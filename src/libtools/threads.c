@@ -183,6 +183,50 @@ emuthread_t* get_thread(void* t)
 }
 #endif
 
+/* Host fork child cleanup: only the forking thread survives in the new
+ * process, so active guest worker count and clone scratch ownership must be
+ * reset. The current thread's emulator/TLS state is intentionally retained. */
+void weft_thread_reset_after_fork(void)
+{
+    atomic_store_explicit(&g_active_emu_workers, 0, memory_order_relaxed);
+    if(my_context)
+        my_context->stack_clone_used = 0;
+#ifdef BAD_PKILL
+    pthread_mutex_init(&threads_mutex, NULL);
+    threads_alive = NULL;
+#endif
+}
+
+static void* weft_alloc_guarded_stack(size_t requested, int is32bits, size_t* out_total)
+{
+    size_t page = box64_pagesize ? box64_pagesize : 4096;
+    if (requested == 0 || requested > SIZE_MAX - (page - 1u))
+        return MAP_FAILED;
+    size_t usable = (requested + page - 1u) & ~(page - 1u);
+    if (!usable || usable > SIZE_MAX - page)
+        return MAP_FAILED;
+    size_t total = usable + page;
+    void* base;
+    if (is32bits)
+        base = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    else
+        base = InternalMmap(NULL, total, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED)
+        return MAP_FAILED;
+    if (mprotect(base, page, PROT_NONE) != 0) {
+        munmap(base, total);
+        return MAP_FAILED;
+    }
+    setProtection_stack((uintptr_t)base, page, PROT_NONE);
+    setProtection_stack((uintptr_t)base + page, usable,
+                        PROT_READ | PROT_WRITE);
+    if (out_total)
+        *out_total = total;
+    return base;
+}
+
 static pthread_key_t thread_key;
 static int thread_key_ready = 0;
 
@@ -282,24 +326,27 @@ x64emu_t* thread_get_emu(void)
 	if(!thread_key_ready) return NULL;
 	emuthread_t *et = (emuthread_t*)pthread_getspecific(thread_key);
 	if(!et) {
-		// this should not happens. So if it happens, use a small stack
-		int stacksize = 256*1024;
-		if (my_context && my_context->no_main_elf && my_context->stacksz > 256 * 1024)
+		// Lazily-created host-thread emulator: use the configured guest stack
+		// size (including small 64KiB configurations) with a guard page.
+		size_t stacksize = 256*1024;
+		if (my_context && my_context->no_main_elf && my_context->stacksz)
 			stacksize = my_context->stacksz;
-		void* stack = NULL;
-		if(box64_is32bits)
-			stack = mmap(NULL, stacksize, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT, -1, 0);
-		else
-            stack = InternalMmap(NULL, stacksize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
-		if(stack!=MAP_FAILED && !box64_quit)	// to avoid marking memory when box64 is quitting
-			setProtection_stack((uintptr_t)stack, stacksize, PROT_READ|PROT_WRITE);
+		size_t total = 0;
+		void* stack = weft_alloc_guarded_stack(stacksize, box64_is32bits, &total);
+		if(stack==MAP_FAILED)
+			return NULL;
 		sigset_t sigs;
 		sigemptyset(&sigs);
 		sigaddset(&sigs, SIGSEGV);
 		sigaddset(&sigs, SIGBUS);
 		sigaddset(&sigs, SIGILL);
 		pthread_sigmask(SIG_UNBLOCK, &sigs, NULL);
-		x64emu_t *emu = NewX64Emu(my_context, my_context->exit_bridge, (uintptr_t)stack, stacksize, 1);
+		x64emu_t *emu = NewX64Emu(my_context, my_context->exit_bridge, (uintptr_t)stack, (int)total, 1);
+		if(!emu) {
+			munmap(stack, total);
+			freeProtection((uintptr_t)stack, total);
+			return NULL;
+		}
 		SetupX64Emu(emu, NULL);
 		refreshTLSData(emu);
 		thread_set_emu(emu);
@@ -638,31 +685,45 @@ EXPORT int my_pthread_setattr_default_np(x64emu_t* emu, pthread_attr_t* attr)
 EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_routine, void* arg)
 {
 	int stacksize = 2*1024*1024;	//default stack size is 2Mo
+	if(my_context && my_context->no_main_elf && my_context->stacksz)
+		stacksize = (int)my_context->stacksz;
 	void* attr_stack;
 	size_t attr_stacksize;
 	int own;
-	void* stack;
+	void* stack = MAP_FAILED;
+	int emu_stacksize = stacksize;
 
 	if(attr) {
 		size_t stsize;
 		PTHREAD_ATTR_ALIGN(attr);
-		if(pthread_attr_getstacksize(PTHREAD_ATTR(attr), &stsize)==0)
+		if(pthread_attr_getstacksize(PTHREAD_ATTR(attr), &stsize)==0) {
 			stacksize = stsize;
+			emu_stacksize = stacksize;
+		}
 	}
 	if(GetStackSize((uintptr_t)attr, &attr_stack, &attr_stacksize))
 	{
 		stack = attr_stack;
-		stacksize = attr_stacksize;
+		emu_stacksize = attr_stacksize;
 		own = 0;
 	} else {
-		stack = InternalMmap(NULL, stacksize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
+		size_t total = 0;
+		stack = weft_alloc_guarded_stack(stacksize, box64_is32bits, &total);
 		if(stack!=MAP_FAILED)
-			setProtection_stack((uintptr_t)stack, stacksize, PROT_READ|PROT_WRITE);
+			emu_stacksize = total;
 		own = 1;
 	}
 
 	emuthread_t *et = (emuthread_t*)box_calloc(1, sizeof(emuthread_t));
-    x64emu_t *emuthread = NewX64Emu(my_context, (uintptr_t)start_routine, (uintptr_t)stack, stacksize, own);
+    x64emu_t *emuthread = (stack!=MAP_FAILED) ? NewX64Emu(my_context, (uintptr_t)start_routine, (uintptr_t)stack, emu_stacksize, own) : NULL;
+	if(!emuthread) {
+		if(own && stack!=MAP_FAILED) {
+			munmap(stack, emu_stacksize);
+			freeProtection((uintptr_t)stack, emu_stacksize);
+		}
+		box_free(et);
+		return EAGAIN;
+	}
 	SetupX64Emu(emuthread, emu);
 	//SetFS(emuthread, GetFS(emu));
 	et->emu = emuthread;
@@ -694,12 +755,24 @@ EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_rou
 
 void* my_prepare_thread(x64emu_t *emu, void* f, void* arg, int ssize, void** pet)
 {
-	int stacksize = (ssize)?ssize:(2*1024*1024);	//default stack size is 2Mo
-    void* stack = InternalMmap(NULL, stacksize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
-    if(stack!=MAP_FAILED)
-		setProtection_stack((uintptr_t)stack, stacksize, PROT_READ|PROT_WRITE);
+	size_t stacksize = (ssize)?(size_t)ssize:(size_t)(2*1024*1024);	//default stack size is 2Mo
+	if(!ssize && my_context && my_context->no_main_elf && my_context->stacksz)
+		stacksize = my_context->stacksz;
+	size_t total = 0;
+	void* stack = weft_alloc_guarded_stack(stacksize, box64_is32bits, &total);
+	if(stack==MAP_FAILED) {
+		*pet = NULL;
+		return NULL;
+	}
 	emuthread_t *et = (emuthread_t*)box_calloc(1, sizeof(emuthread_t));
-	x64emu_t *emuthread = NewX64Emu(emu->context, (uintptr_t)f, (uintptr_t)stack, stacksize, 1);
+	x64emu_t *emuthread = NewX64Emu(emu->context, (uintptr_t)f, (uintptr_t)stack, (int)total, 1);
+	if(!emuthread) {
+		munmap(stack, total);
+		freeProtection((uintptr_t)stack, total);
+		box_free(et);
+		*pet = NULL;
+		return NULL;
+	}
 	SetupX64Emu(emuthread, emu					);
 	//SetFS(emuthread, GetFS(emu));
 	et->emu = emuthread;

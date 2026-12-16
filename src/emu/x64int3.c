@@ -37,42 +37,52 @@
 
 typedef int32_t (*iFpppp_t)(void*, void*, void*, void*);
 
+extern void updateGlibcTidCache(void);
+
 x64emu_t* x64emu_fork(x64emu_t* emu, int forktype)
 {
     // execute atforks prepare functions, in reverse order
     for (int i=my_context->atfork_sz-1; i>=0; --i)
         if(my_context->atforks[i].prepare)
             EmuCall(emu, my_context->atforks[i].prepare);
-    //int type = emu->type;
     int v;
-    if(forktype==2) {
+    int fork_errno = 0;
+    if(forktype==2 && emu->forkpty_info) {
         iFpppp_t forkpty = (iFpppp_t)emu->forkpty_info->f;
         v = forkpty(emu->forkpty_info->amaster, emu->forkpty_info->name, emu->forkpty_info->termp, emu->forkpty_info->winp);
+        fork_errno = errno;
         emu->forkpty_info = NULL;
     } /*else if(forktype==3)
         v = vfork();*/
-    else
+    else {
         v = fork();
-    /*if(type == EMUTYPE_MAIN)
-        thread_set_emu(emu);*/
-    if(v==EAGAIN || v==ENOMEM) {
-        // error...
-    } else if(v!=0) {  
+        fork_errno = errno;
+    }
+    if(v < 0) {
+        // Fork error: do not run parent/child atfork handlers as if a child
+        // or parent continuation existed; preserve host errno for the guest.
+    } else if(v > 0) {
         // execute atforks parent functions
         for (int i=0; i<my_context->atfork_sz; ++i)
             if(my_context->atforks[i].parent)
                 EmuCall(emu, my_context->atforks[i].parent);
         if(forktype==3) {
             // vfork, the parent wait the end or execve of the son
-            waitpid(v, NULL, WEXITED);
+            while(waitpid(v, NULL, WEXITED) < 0 && errno == EINTR)
+                ;
         }
-    } else if(v==0) {
-        // execute atforks child functions
+        errno = fork_errno;
+    } else {
+        // Child: refresh guest glibc's cached tid before guest child atfork
+        // callbacks run, then run guest atfork child handlers in order.
+        updateGlibcTidCache();
         for (int i=0; i<my_context->atfork_sz; ++i)
             if(my_context->atforks[i].child)
                 EmuCall(emu, my_context->atforks[i].child);
     }
     R_EAX = v;
+    if(v < 0)
+        errno = fork_errno;
     return emu;
 }
 

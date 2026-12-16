@@ -90,6 +90,14 @@ void la64_native_call_pass3(dynarec_la64_t* dyn, la64_native_call_t call);
 
 static dynablock_t* native_call_blocks[LA64_NATIVE_LAST] = { NULL };
 
+void reset_la64_native_caches(void)
+{
+    for (int i = 0; i < LA64_NATIVE_LAST; i++)
+        native_call_blocks[i] = NULL;
+    nofpufuncs = NULL;
+    nofpufuncs_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+}
+
 static uint8_t dummy_code[] = { 0x90, 0xc3 };
 
 void* create_native_call(la64_native_call_t call)

@@ -102,4 +102,12 @@ void cancel_deferred_signal_processing(x64emu_t* emu);
 void init_signal_helper(box64context_t* context);
 void fini_signal_helper(void);
 
+/* Embedded Weft engine signal coexistence (task 6.3b). */
+void weft_signal_helper_configure(int embedded, int host_dispatch);
+int weft_signal_helper_is_embedded(void);
+int weft_signal_handle_guest_signal(int native_sig, siginfo_t* info, void* ucntx);
+void weft_signal_chain_host(int native_sig, siginfo_t* info, void* ucntx);
+void weft_signal_log_diag(int32_t sig, x64emu_t* emu, siginfo_t* info,
+                          void* native_pc, uintptr_t x64pc, void* addr, void* db);
+
 #endif //__SIGNALS_H__

@@ -47,9 +47,16 @@ void EmitSignal(x64emu_t* emu, int sig, void* addr, int code)
         info.si_code = 0;
     }
     info.si_addr = addr;
+    if (weft_signal_helper_is_embedded() &&
+        (!my_context->signals[sig] || my_context->signals[sig] == 0)) {
+        weft_signal_log_diag(sig, emu, &info, NULL, R_RIP, addr, NULL);
+        weft_signal_chain_host(signal_from_x64(sig), &info, NULL);
+        return;
+    }
     const char* x64name = NULL;
     const char* elfname = NULL;
-    if (BOX64ENV(log) > LOG_INFO || BOX64ENV(dynarec_dump) || BOX64ENV(showsegv)) {
+    if (BOX64ENV(log) > LOG_INFO || BOX64ENV(dynarec_dump) ||
+        BOX64ENV(showsegv) || weft_signal_helper_is_embedded()) {
         x64name = getAddrFunctionName(R_RIP);
         elfheader_t* elf = FindElfAddress(my_context, R_RIP);
         if (elf)

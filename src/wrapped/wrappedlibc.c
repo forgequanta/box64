@@ -4341,6 +4341,19 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
     (void)emu;
     if(BOX64ENV(dynarec_log)>=LOG_DEBUG) {printf_log(LOG_NONE, "mmap64(%p, 0x%zx, 0x%x, 0x%x, %d, %zd) ", addr, length, prot, flags, fd, offset);}
 
+    if((emu || box64_is32bits) && length) {
+        uintptr_t gstart = (uintptr_t)addr;
+        if(length > (size_t)(UINTPTR_MAX - gstart)) {
+            errno = EINVAL;
+            return MAP_FAILED;
+        }
+        if((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
+           !guestmem_guest_mmap_fixed_allowed(gstart, length)) {
+            errno = EPERM;
+            return MAP_FAILED;
+        }
+    }
+
     if(!have48bits && !box64_is32bits) {
         int mmap_limit_flag = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
         // Avoid large address-space allocations by V8 sandbox, which will try allocating
@@ -4589,6 +4602,20 @@ EXPORT void* my_mremap(x64emu_t* emu, void* old_addr, size_t old_size, size_t ne
     last_mmap_0_len = 0;
     #endif
     (void)emu;
+    if(emu || box64_is32bits) {
+        if(old_addr && old_size &&
+           !guestmem_guest_memory_allowed((uintptr_t)old_addr, old_size)) {
+            errno = EPERM;
+            return MAP_FAILED;
+        }
+#ifdef MREMAP_FIXED
+        if((flags & MREMAP_FIXED) && new_addr && new_size &&
+           !guestmem_guest_mmap_fixed_allowed((uintptr_t)new_addr, new_size)) {
+            errno = EPERM;
+            return MAP_FAILED;
+        }
+#endif
+    }
     uint32_t oldflag = (uint32_t)memExist((uintptr_t)old_addr);
     lockMmapMutex();
     if((emu || box64_is32bits) && (BOX64ENV(log)>=LOG_DEBUG || BOX64ENV(dynarec_log)>=LOG_DEBUG)) {printf_log(LOG_NONE, "mremap(%p, %lu, %lu, %d, %p)=>", old_addr, old_size, new_size, flags, new_addr);}
@@ -4648,6 +4675,17 @@ EXPORT int my_munmap(x64emu_t* emu, void* addr, size_t length)
 {
     (void)emu;
     if((emu || box64_is32bits) && (BOX64ENV(log)>=LOG_DEBUG || BOX64ENV(dynarec_log)>=LOG_DEBUG)) {printf_log(LOG_NONE, "munmap(%p, 0x%lx)\n", addr, length);}
+    if((emu || box64_is32bits) && addr && length) {
+        uintptr_t gstart = (uintptr_t)addr;
+        if(length > (size_t)(UINTPTR_MAX - gstart)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if(!guestmem_guest_memory_allowed(gstart, length)) {
+            errno = EPERM;
+            return -1;
+        }
+    }
     uintptr_t start = (uintptr_t)addr;
     uintptr_t unmap_start = start;
     size_t unmap_length = length;
@@ -4711,6 +4749,17 @@ EXPORT int my_mprotect(x64emu_t* emu, void *addr, unsigned long len, int prot)
     #endif
     (void)emu;
     if(emu && (BOX64ENV(log)>=LOG_DEBUG || BOX64ENV(dynarec_log)>=LOG_DEBUG)) {printf_log(LOG_NONE, "mprotect(%p, 0x%lx, 0x%x)\n", addr, len, prot);}
+    if((emu || box64_is32bits) && len) {
+        uintptr_t gstart = (uintptr_t)addr;
+        if(len > (unsigned long)(UINTPTR_MAX - gstart)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if(!guestmem_guest_memory_allowed(gstart, (size_t)len)) {
+            errno = EPERM;
+            return -1;
+        }
+    }
     if(prot&PROT_WRITE)
         prot|=PROT_READ;    // PROT_READ is implicit with PROT_WRITE on x86_64
     uintptr_t start = (uintptr_t)addr;

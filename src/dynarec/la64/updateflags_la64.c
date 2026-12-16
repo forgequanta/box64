@@ -29,6 +29,11 @@ void updateflags_pass3(dynarec_la64_t* dyn, uint64_t jmp_df[]);
 
 static dynablock_t* updateflags_la64 = NULL;
 
+void reset_updateflags_la64(void)
+{
+    updateflags_la64 = NULL;
+}
+
 static uint8_t dummy_code[] = {0x90, 0xc3};
 
 void* create_updateflags()

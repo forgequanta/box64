@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include "debug.h"
@@ -38,6 +39,7 @@
 #include "fileutils.h"
 #include "bridge.h"
 #include "alternate.h"
+#include "signals.h"
 #include "wrapper.h"
 #include "emu/x64emu_private.h"
 #include "emu/x87emu_private.h"
@@ -66,6 +68,13 @@ wrapper_t weft_engine_lookup_wrapper(const char* name);
 void weft_box64_set_exit_policy(int policy);
 int weft_box64_get_exit_policy(void);
 extern FILE* ftrace;
+#if defined(DYNAREC)
+extern void reset_dynarec_native_caches(void);
+#endif
+#if defined(DYNAREC) && defined(LA64)
+extern void reset_updateflags_la64(void);
+extern void reset_la64_native_caches(void);
+#endif
 
 typedef struct weft_callback_entry {
     struct weft_callback_entry* next;
@@ -98,10 +107,34 @@ struct weft_engine {
     weft_callback_entry_t* callbacks;
     weft_engine_callback_dispatch_fn callback_dispatch;
     void* callback_dispatch_user;
+    void* stack_map_base;
+    size_t stack_map_size;
 };
 
 static pthread_mutex_t g_engine_mutex = PTHREAD_MUTEX_INITIALIZER;
 static weft_engine* g_active_engine = NULL;
+static pthread_once_t g_engine_atfork_once = PTHREAD_ONCE_INIT;
+
+static void weft_engine_atfork_child(void)
+{
+    /* The child is single-threaded; any lock inherited as held belonged to a
+     * vanished thread. Reinitialize the engine-level mutexes so guest calls
+     * and weft_unload() in the fork child cannot deadlock. */
+    pthread_mutex_init(&g_engine_mutex, NULL);
+    weft_engine* e = g_active_engine;
+    if (e) {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&e->op_lock, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+}
+
+static void weft_engine_register_atfork(void)
+{
+    (void)pthread_atfork(NULL, NULL, weft_engine_atfork_child);
+}
 static const char* const WEFT_GUEST_NAME = "weft";
 static __thread char weft_tls_error[512];
 
@@ -218,24 +251,39 @@ static void setup_library_paths(box64context_t* ctx, const char* explicit_paths)
     ParseList(".:bin", &ctx->box64_path, 1);
 }
 
-static int apply_guest_stack_size(box64context_t* ctx, size_t requested)
+static int apply_guest_stack_size(weft_engine* e, box64context_t* ctx,
+                                  size_t requested)
 {
     if (!requested)
         return 0;
     size_t page = box64_pagesize ? box64_pagesize : 4096;
-    size_t sz = (requested + page - 1u) & ~(page - 1u);
-    if (ctx->stack)
-        munmap(ctx->stack, ctx->stacksz);
-    void* stack = mmap(NULL, sz, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN, -1, 0);
-    if (stack == MAP_FAILED) {
-        ctx->stack = NULL;
-        ctx->stacksz = 0;
+    if (requested > SIZE_MAX - (page - 1u))
+        return -1;
+    size_t usable = (requested + page - 1u) & ~(page - 1u);
+    if (usable == 0 || usable > SIZE_MAX - page)
+        return -1;
+    size_t total = usable + page;
+    // Guard page below the usable stack; no MAP_GROWSDOWN so deep recursion
+    // cannot silently extend beyond the configured guest_stack_size.
+    void* base = mmap(NULL, total, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED)
+        return -1;
+    if (mprotect(base, page, PROT_NONE) != 0) {
+        munmap(base, total);
         return -1;
     }
-    ctx->stack = stack;
-    ctx->stacksz = sz;
-    setProtection_stack((uintptr_t)stack, sz, PROT_READ | PROT_WRITE);
+    setProtection_stack((uintptr_t)base, page, PROT_NONE);
+    setProtection_stack((uintptr_t)base + page, usable,
+                        PROT_READ | PROT_WRITE);
+    if (ctx->stack) {
+        munmap(ctx->stack, ctx->stacksz);
+        freeProtection((uintptr_t)ctx->stack, ctx->stacksz);
+    }
+    ctx->stack = (unsigned char*)base + page;
+    ctx->stacksz = usable;
+    e->stack_map_base = base;
+    e->stack_map_size = total;
     return 0;
 }
 
@@ -317,6 +365,7 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     if (c.log_path && *c.log_path)
         e->log_path = box_strdup(c.log_path);
 
+    (void)pthread_once(&g_engine_atfork_once, weft_engine_register_atfork);
     pthread_mutex_lock(&g_engine_mutex);
     if (g_active_engine) {
         pthread_mutex_unlock(&g_engine_mutex);
@@ -390,6 +439,12 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     box64_nolibs = 0;
     box64_guest_name = WEFT_GUEST_NAME;
 
+    // Configure box64 signal handler installation before NewBox64Context()
+    // calls initAllHelpers()/init_signal_helper(): embedded mode saves host
+    // sync-exception handlers and (unless host_dispatch_signal=1) installs the
+    // engine handler for conditional restore during cleanup.
+    weft_signal_helper_configure(1, c.host_dispatch_signal);
+
     my_context = NewBox64Context(1);
     if (!my_context) {
         weft_set_error("weft_engine_init: NewBox64Context failed");
@@ -418,7 +473,7 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
         goto fail;
     }
     stack_allocated = 1;
-    if (apply_guest_stack_size(my_context, e->guest_stack_size)) {
+    if (apply_guest_stack_size(e, my_context, e->guest_stack_size)) {
         int saved_errno = errno;
         weft_set_error("weft_engine_init: cannot allocate requested guest stack size %zu: %s",
                        e->guest_stack_size, strerror(saved_errno));
@@ -455,17 +510,30 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
 fail:
     if (emu)
         FreeX64Emu(&emu);
+    if (!context_created) {
+        // init_signal_helper may not have run; make sure any configured
+        // embedded state is cleared and no handler was left behind.
+        fini_signal_helper();
+    }
     if (my_context) {
-        void* st = my_context->stack;
-        size_t stsz = (size_t)my_context->stacksz;
+        void* st = e->stack_map_base ? e->stack_map_base : my_context->stack;
+        size_t stsz = e->stack_map_base ? e->stack_map_size
+                                        : (size_t)my_context->stacksz;
         weft_fini_env_files();
 #ifndef STATICBUILD
         guest_alloc_fini();
 #endif
         FreeBox64Context(&my_context);
+#if defined(DYNAREC)
+        reset_dynarec_native_caches();
+#endif
+#if defined(DYNAREC) && defined(LA64)
+        reset_updateflags_la64();
+        reset_la64_native_caches();
+#endif
         if (context_created)
             weft_reset_all_helpers();
-        if (stack_allocated && st && stsz)
+        if ((stack_allocated || e->stack_map_base) && st && stsz)
             munmap(st, stsz);
     }
     free_callback_entries(e);
@@ -512,9 +580,17 @@ void weft_engine_cleanup(weft_engine* e)
         guest_alloc_fini();
 #endif
 
-        void* st = my_context->stack;
-        size_t stsz = (size_t)my_context->stacksz;
+        void* st = e->stack_map_base ? e->stack_map_base : my_context->stack;
+        size_t stsz = e->stack_map_base ? e->stack_map_size
+                                        : (size_t)my_context->stacksz;
         FreeBox64Context(&my_context);
+#if defined(DYNAREC)
+        reset_dynarec_native_caches();
+#endif
+#if defined(DYNAREC) && defined(LA64)
+        reset_updateflags_la64();
+        reset_la64_native_caches();
+#endif
         weft_reset_all_helpers();
         if (st && stsz)
             munmap(st, stsz);
@@ -681,6 +757,64 @@ typedef struct weft_saved_emu {
     int error;
 } weft_saved_emu_t;
 
+static void weft_emu_guest_stack_bounds(x64emu_t* emu, uintptr_t* lo,
+                                            uintptr_t* hi)
+{
+    *lo = 0;
+    *hi = 0;
+    if (!emu || !emu->init_stack || !emu->size_stack)
+        return;
+    uintptr_t base = (uintptr_t)emu->init_stack;
+    size_t sz = emu->size_stack;
+    if (emu->stack2free) {
+        size_t page = box64_pagesize ? box64_pagesize : 4096;
+        if (sz > page) {
+            base += page;
+            sz -= page;
+        }
+    }
+    *lo = base;
+    *hi = base + sz;
+}
+
+/* Public host-call stubs supply a temporary host-heap stack frame containing
+ * the stack arguments. Redirect calls whose RSP is outside the configured
+ * guest stack onto the guarded per-thread guest stack, copying the incoming
+ * stack-argument window, so guest_stack_size applies to all call paths. */
+static int weft_relocate_external_stack(x64emu_t* emu, uint64_t orig_rsp,
+                                        uint64_t* out_rsp)
+{
+    uintptr_t lo = 0, hi = 0;
+    weft_emu_guest_stack_bounds(emu, &lo, &hi);
+    if (!lo || hi <= lo)
+        return 0;
+    if (orig_rsp >= lo && orig_rsp < hi)
+        return 0;
+    uint64_t entry = orig_rsp;
+    if ((entry & 0xFULL) != 8)
+        entry = (entry & ~0xFULL) | 8ULL;
+    uintptr_t orig_pre = (uintptr_t)(entry + 8);
+    size_t usable = hi - lo;
+    size_t copy_len = 4096;
+    if (copy_len + 0x100 + 0x20 > usable) {
+        if (usable < 0x200)
+            return 0;
+        copy_len = usable - 0x200;
+    }
+    uintptr_t new_pre = (hi - copy_len - 0x100) & ~(uintptr_t)0xF;
+    if (new_pre < lo + 0x100)
+        return 0;
+    struct iovec local = { (void*)new_pre, copy_len };
+    struct iovec remote = { (void*)orig_pre, copy_len };
+    ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    if (got < 0)
+        return 0;
+    if ((size_t)got < copy_len)
+        memset((void*)(new_pre + (size_t)got), 0, copy_len - (size_t)got);
+    *out_rsp = (uint64_t)(new_pre - 8);
+    return 1;
+}
+
 int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
 {
     if (!e || !e->initialized) {
@@ -717,9 +851,17 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     // Build the guest call frame. regs->rsp is treated as the desired entry
     // RSP (SysV entry alignment: RSP%16 == 8, with [RSP] = return address).
     // When zero, pick a fresh area below the current guest stack pointer.
+    uint64_t original_rsp = regs->rsp;
+    int redirected_stack = 0;
+    uint64_t call_rsp = original_rsp;
     uint64_t pre_rsp;
-    if (regs->rsp) {
-        uint64_t entry_rsp = regs->rsp;
+    if (original_rsp) {
+        uint64_t relocated = 0;
+        if (weft_relocate_external_stack(emu, original_rsp, &relocated)) {
+            call_rsp = relocated;
+            redirected_stack = 1;
+        }
+        uint64_t entry_rsp = call_rsp;
         if ((entry_rsp & 0xFULL) != 8)
             entry_rsp = (entry_rsp & ~0xFULL) | 8ULL;
         pre_rsp = entry_rsp + 8;
@@ -768,7 +910,7 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     regs->rsi = emu->regs[_RSI].q[0];
     regs->rdi = emu->regs[_RDI].q[0];
     regs->rbp = emu->regs[_RBP].q[0];
-    regs->rsp = pre_rsp - 8;
+    regs->rsp = redirected_stack ? original_rsp : (pre_rsp - 8);
     regs->r8 = emu->regs[_R8].q[0];
     regs->r9 = emu->regs[_R9].q[0];
     regs->r10 = emu->regs[_R10].q[0];
@@ -1143,9 +1285,29 @@ int weft_engine_set_symbol_resolver(weft_engine* e, void* fn, void* user)
 
 int weft_engine_handle_signal(weft_engine* e, int sig, siginfo_t* info, ucontext_t* uc)
 {
-    (void)sig;
-    (void)info;
-    (void)uc;
-    weft_set_error("weft_engine_handle_signal is not implemented yet");
-    return WEFT_ERR_UNSUPPORTED;
+    if (!e || !e->initialized) {
+        weft_set_error("weft_engine_handle_signal: engine is not initialized");
+        return WEFT_SIGNAL_INVALID;
+    }
+    if (sig <= 0 || sig >= NSIG) {
+        weft_set_error("weft_engine_handle_signal: invalid signal %d", sig);
+        return WEFT_SIGNAL_INVALID;
+    }
+    if (!info || !uc) {
+        weft_set_error("weft_engine_handle_signal: NULL siginfo or ucontext");
+        return WEFT_SIGNAL_INVALID;
+    }
+    if (!my_context) {
+        weft_set_error("weft_engine_handle_signal: no active engine context");
+        return WEFT_SIGNAL_INVALID;
+    }
+    int olderr = errno;
+    int handled = weft_signal_handle_guest_signal(sig, info, uc);
+    errno = olderr;
+    if (handled) {
+        weft_clear_error();
+        return WEFT_SIGNAL_HANDLED;
+    }
+    weft_clear_error();
+    return WEFT_SIGNAL_UNHANDLED;
 }
