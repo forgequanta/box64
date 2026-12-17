@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -219,6 +220,96 @@ void initCycleLog(box64context_t* context)
 }
 
 EXPORTDYN
+/*
+ * Built-in default library classification (task 5.3). Keep this table and
+ * strict ".so(\.digits)*" matching rule identical to src/loader/policy.c;
+ * the loader suite compares the direct-engine default against that policy
+ * oracle for boundary names.
+ */
+static const char* const weft_default_wrapped_libs[] = {
+    "libc.so",          "libm.so",          "libpthread.so",
+    "libdl.so",         "librt.so",         "ld-linux-x86-64.so",
+    "libresolv.so",     "libutil.so",       "libanl.so",
+    "libcrypt.so",      "libnsl.so",        "libmvec.so",
+    "libatomic.so",     "libbsd.so",
+    "libX11.so",        "libXext.so",       "libXrender.so",
+    "libXrandr.so",     "libXfixes.so",     "libXcursor.so",
+    "libXi.so",         "libXinerama.so",   "libXxf86vm.so",
+    "libXft.so",        "libXss.so",        "libXpm.so",
+    "libXau.so",        "libXdmcp.so",      "libX11-xcb.so",
+    "libXtst.so",       "libXt.so",         "libXaw.so",
+    "libXcomposite.so", "libXdamage.so",    "libXpresent.so",
+    "libXmu.so",        "libSM.so",         "libICE.so",
+    "libxkbcommon.so",  "libxkbcommon-x11.so",
+    "libxkbfile.so",    "libxkbregistry.so",
+    "libxcb.so",        "libxcb-cursor.so", "libxcb-xfixes.so",
+    "libxcb-shape.so",  "libxcb-shm.so",    "libxcb-randr.so",
+    "libxcb-present.so", "libxcb-image.so", "libxcb-keysyms.so",
+    "libxcb-xtest.so",  "libxcb-glx.so",    "libxcb-dri2.so",
+    "libxcb-dri3.so",   "libxcb-icccm.so",  "libxcb-util.so",
+    "libxcb-render-util.so", "libxcb-render.so", "libxcb-res.so",
+    "libxcb-sync.so",   "libxcb-xinerama.so", "libxcb-xinput.so",
+    "libxcb-xkb.so",
+    "libGL.so",         "libGLX.so",        "libGLX_nvidia.so",
+    "libEGL.so",        "libGLESv2.so",     "libGLU.so",
+    "libOpenGL.so",     "libasound.so",     "libpulse.so",
+    "libpulse-simple.so", "libpulse-mainloop-glib.so",
+    "libvulkan.so",     "libtcmalloc_minimal.so",
+    NULL
+};
+
+static int weft_default_versionless_match(const char* tok, const char* name,
+                                          size_t nlen)
+{
+    size_t tlen = strlen(tok);
+    size_t i;
+    if (nlen < tlen || memcmp(name, tok, tlen) != 0)
+        return 0;
+    if (nlen == tlen)
+        return 1;
+    i = tlen;
+    while (i < nlen) {
+        if (name[i] != '.')
+            return 0;
+        i++;
+        if (i >= nlen || !isdigit((unsigned char)name[i]))
+            return 0;
+        while (i < nlen && isdigit((unsigned char)name[i]))
+            i++;
+    }
+    return 1;
+}
+
+int weft_default_library_policy(void* user, const char* path, const char* name)
+{
+    (void)user;
+    const char* src = (path && path[0]) ? path : name;
+    if (!src)
+        return -1;
+    const char* start = src;
+    while (*start && isspace((unsigned char)*start))
+        start++;
+    const char* end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1]))
+        end--;
+    if (end == start)
+        return -1;
+    const char* slash = NULL;
+    for (const char* p = start; p < end; ++p)
+        if (*p == '/')
+            slash = p;
+    const char* base = slash ? slash + 1 : start;
+    if (base >= end)
+        return -1;
+    size_t nlen = (size_t)(end - base);
+    for (int i = 0; weft_default_wrapped_libs[i]; ++i) {
+        if (weft_default_versionless_match(weft_default_wrapped_libs[i],
+                                           base, nlen))
+            return 1;
+    }
+    return 0;
+}
+
 box64context_t *NewBox64Context(int argc)
 {
 #ifdef BUILD_DYNAMIC
@@ -229,6 +320,9 @@ box64context_t *NewBox64Context(int argc)
 #endif
     // init and put default values
     box64context_t *context = my_context = (box64context_t*)box_calloc(1, sizeof(box64context_t));
+
+    context->weft_library_policy = (void*)weft_default_library_policy;
+    context->weft_library_policy_user = NULL;
 
     initCycleLog(context);
 

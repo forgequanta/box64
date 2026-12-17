@@ -450,31 +450,7 @@ static void initDummyLib(library_t *lib)
     lib->type = LIB_UNNKNOW;
 }
 
-static const char* essential_libs[] = {
-    "libc.so.6", "libpthread.so.0", "librt.so.1", "libGL.so.1", "libGL.so", "libX11.so.6",
-    "libasound.so.2", "libdl.so.2", "libm.so.6", "libbsd.so.0", "libutil.so.1", "libresolv.so.2", "libresolv.so",
-    "libXxf86vm.so.1", "libXinerama.so.1", "libXrandr.so.2", "libXext.so.6", "libXfixes.so.3", "libXcursor.so.1",
-    "libXrender.so.1", "libXft.so.2", "libXi.so.6", "libXss.so.1", "libXpm.so.4", "libXau.so.6", "libXdmcp.so.6",
-    "libX11-xcb.so.1", "libxcb.so.1", "libxcb-xfixes.so.0", "libxcb-shape.so.0", "libxcb-shm.so.0", "libxcb-randr.so.0",
-    "libxcb-image.so.0", "libxcb-keysyms.so.1", "libxcb-xtest.so.0", "libxcb-glx.so.0", "libxcb-dri2.so.0", "libxcb-dri3.so.0",
-    "libXtst.so.6", "libXt.so.6", "libXcomposite.so.1", "libXdamage.so.1", "libXmu.so.6", "libxkbcommon.so.0",
-    "libxkbcommon-x11.so.0", "libpulse-simple.so.0", "libpulse.so.0", "libvulkan.so.1", "libvulkan.so",
-    "ld-linux-x86-64.so.2", "libtcmalloc_minimal.so.0", "libtcmalloc_minimal.so.4", "libanl.so.1",
-    "ld-linux.so.2", "ld-linux.so.3", "libthread_db.so.1"
-};
-static const char* essential_libs_egl[] = {
-    "libEGL.so", "libGLESv2.so"
-};
-static int isEssentialLib(const char* name) {
-    for (unsigned int i=0; i<sizeof(essential_libs)/sizeof(essential_libs[0]); ++i)
-        if(!strcmp(name, essential_libs[i]))
-            return 1;
-    if(BOX64ENV(wrap_egl))
-        for (unsigned int i=0; i<sizeof(essential_libs_egl)/sizeof(essential_libs_egl[0]); ++i)
-            if(!strcmp(name, essential_libs_egl[i]))
-                return 1;
-    return 0;
-}
+extern void dl_set_error(const char* msg);
 
 #define NLIBS       16
 typedef struct lib_brick_s {
@@ -533,39 +509,37 @@ library_t *NewLibrary(const char* path, box64context_t* context, elfheader_t* ve
             return NULL;
         }
     }
-    int notwrapped = FindInCollection(lib->name, &context->box64_emulated_libs);
-    int essential = isEssentialLib(lib->name);
-    if(!notwrapped && BOX64ENV(prefer_emulated) && !essential)
-        notwrapped = 1;
-    int precise = (!BOX64ENV(prefer_wrapped) && !essential && path && strchr(path, '/'))?1:0;
-    if(!notwrapped && precise && strstr(path, "libtcmalloc_minimal.so"))
-        precise = 0;    // allow native version for tcmalloc_minimum
-    /*
-    if(!notwrapped && precise && strstr(path, "libEGL.so"))
-        precise = 0;    // allow native version for EGL
-    if(!notwrapped && precise && strstr(path, "libGLESv2.so"))
-        precise = 0;    // allow native version for GLESv2
-    */
-    // check if name is libSDL_sound-1.0.so.1 but with SDL2 loaded, then try emulated first...
-    if(!notwrapped && !strcmp(lib->name, "libSDL_sound-1.0.so.1") && my_context->sdl2lib)
-        notwrapped = 1;
-    // And now, actually loading a library
-    // look for native(wrapped) libs first
-    if(!notwrapped && !precise)
+    /* Single wrapped/emulated decision path: ask the embedded loader policy
+     * hook (installed via weft_engine_config) or its built-in default. The
+     * chosen category is the only load attempt; a failure never silently
+     * retries the other category. */
+    typedef int (*weft_library_policy_fn)(void*, const char*, const char*);
+    weft_library_policy_fn policy_fn = context
+        ? (weft_library_policy_fn)context->weft_library_policy
+        : NULL;
+    int decision = policy_fn
+        ? policy_fn(context->weft_library_policy_user, path, lib->name)
+        : weft_default_library_policy(NULL, path, lib->name);
+    if(decision < 0) {
+        char msg[1024];
+        snprintf(msg, sizeof(msg),
+                 "Cannot classify library \"%s\" (%s) via loader policy",
+                 path ? path : "(null)", lib->name ? lib->name : "(null)");
+        dl_set_error(msg);
+        box_free(lib->name);
+        box_free(lib->path);
+        initDummyLib(lib);
+        return NULL;
+    }
+    if(decision == 1)
         initWrappedLib(lib, context);
-    // then look for a native one
-    if(lib->type==LIB_UNNKNOW)
+    else
         initEmulatedLib(path, lib, context, verneeded, rpath);
-    // still not loaded but notwrapped indicated: use wrapped...
-    if(lib->type==LIB_UNNKNOW && notwrapped && !precise)
-        initWrappedLib(lib, context);
-    // nothing loaded, so error...
     if(lib->type==LIB_UNNKNOW)
     {
         box_free(lib->name);
         box_free(lib->path);
         initDummyLib(lib);
-        //box_free(lib);
         return NULL;
     }
 

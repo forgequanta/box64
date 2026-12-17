@@ -5,6 +5,7 @@
 // without libbox64.c and without any libpython integration.
 #include "weft_engine.h"
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
@@ -247,43 +248,103 @@ static int validate_config(const weft_engine_config* c)
     return 1;
 }
 
+/* True when explicit_paths contains at least one non-empty, non-whitespace
+ * ':'-separated entry. Empty or whitespace-only values select the documented
+ * built-in defaults, matching the loader policy's trimming semantics. */
+static int has_explicit_library_path(const char* explicit_paths)
+{
+    if (!explicit_paths)
+        return 0;
+    const char* p = explicit_paths;
+    while (*p) {
+        const char* colon = strchr(p, ':');
+        const char* end = colon ? colon : p + strlen(p);
+        while (p < end && isspace((unsigned char)*p))
+            ++p;
+        if (p < end)
+            return 1;
+        if (!colon)
+            break;
+        p = colon + 1;
+    }
+    return 0;
+}
+
+/* Split a ':'-separated path list, trimming surrounding whitespace and
+ * ignoring empty entries (same normalization as src/loader/policy.c).
+ * AddPath/ParseList copy into a MAX_PATH (4096) stack buffer in pathcoll.c,
+ * so entries that do not fit are skipped here instead of overflowing it. */
+static void add_trimmed_library_paths(const char* list,
+                                      path_collection_t* collection)
+{
+    if (!list)
+        return;
+    if (collection->cap)
+        FreeCollection(collection);
+    const char* p = list;
+    while (*p) {
+        const char* colon = strchr(p, ':');
+        const char* end = colon ? colon : p + strlen(p);
+        while (p < end && isspace((unsigned char)*p))
+            ++p;
+        while (end > p && isspace((unsigned char)end[-1]))
+            --end;
+        if (end > p) {
+            size_t len = (size_t)(end - p);
+            /* AddPath copies into a 4096-byte buffer and may append '/', so
+             * only entries of at most 4094 bytes fit safely. */
+            if (len < 4095) {
+                char* entry = (char*)box_calloc(len + 1, 1);
+                if (entry) {
+                    memcpy(entry, p, len);
+                    AddPath(entry, collection, 1);
+                    box_free(entry);
+                }
+            } else {
+                printf_log(LOG_INFO,
+                           "weft-engine: ignoring over-long library_paths entry "
+                           "(%zu bytes, max %d)\n",
+                           len, 4094);
+            }
+        }
+        if (!colon)
+            break;
+        p = colon + 1;
+    }
+}
+
 static void setup_library_paths(box64context_t* ctx, const char* explicit_paths)
 {
-    const char* liblist =
-        (explicit_paths && *explicit_paths) ? explicit_paths
-                                            : ".:lib:lib64:x86_64:bin64:libs64";
-    ParseList(liblist, &ctx->box64_ld_lib, 1);
+    /* Documented default search set (used only when library_paths is unset,
+     * empty or whitespace-only). When library_paths is explicit, it is the
+     * sole non-ELF search source: no host default directories and no host
+     * environment variables are appended. ELF RPATH/RUNPATH/$ORIGIN still
+     * resolve through box64's LoadNeededLibs/ExpandNeededLibs. */
+    static const char* const default_liblist =
+        ".:lib:lib64:x86_64:bin64:libs64";
+    if (has_explicit_library_path(explicit_paths)) {
+        add_trimmed_library_paths(explicit_paths, &ctx->box64_ld_lib);
+    } else {
+        add_trimmed_library_paths(default_liblist, &ctx->box64_ld_lib);
 
-    static const char* const default_dirs[] = {
-        "/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/x86_64-linux-gnu/lib",
-        "/usr/lib/box64-x86_64-linux-gnu",
-        "/opt/box64/lib64",
-        "/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu",
-        "/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu",
-        NULL
-    };
-    for (int i = 0; default_dirs[i]; ++i) {
-        if (FileExist(default_dirs[i], 0))
-            AddPath(default_dirs[i], &ctx->box64_ld_lib, 1);
+        static const char* const default_dirs[] = {
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/x86_64-linux-gnu/lib",
+            "/usr/lib/box64-x86_64-linux-gnu",
+            "/opt/box64/lib64",
+            "/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu",
+            "/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu",
+            NULL
+        };
+        for (int i = 0; default_dirs[i]; ++i) {
+            if (FileExist(default_dirs[i], 0))
+                AddPath(default_dirs[i], &ctx->box64_ld_lib, 1);
+        }
     }
 
-    static const char* const emulated_libs[] = {
-        "libssl.so.1", "libssl.so.1.0.0", "libcrypto.so.1",
-        "libcrypto.so.1.0.0", "libunwind.so.8", "libpng12.so.0",
-        "libpng16.so.16", "libcurl.so.4", "libtbbmalloc.so.2",
-        "libtbbmalloc_proxy.so.2", "libicuuc.so.64", "libicui18n.so.64",
-        "libicuuc.so.66", "libicui18n.so.66", "libicuuc.so.67",
-        "libicui18n.so.67", "libicuuc.so.68", "libicui18n.so.68",
-        "libicuuc.so.72", "libicui18n.so.72", "libicuuc.so.73",
-        "libicui18n.so.73", "libicuuc.so.74", "libicui18n.so.74",
-        "libicuuc.so.75", "libicui18n.so.75", "libicuuc.so.76",
-        "libicui18n.so.76", "libSDL3.so.0", NULL
-    };
-    for (int i = 0; emulated_libs[i]; ++i)
-        AddPath(emulated_libs[i], &ctx->box64_emulated_libs, 0);
-
+    /* Library category decisions come exclusively from the engine policy hook
+     * (or the matching built-in fallback), not box64_emulated_libs. */
     ParseList(".:bin", &ctx->box64_path, 1);
 }
 
@@ -494,10 +555,14 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
         box64_pagesize = 4096;
 
     weft_load_env_defaults();
-    // Prefer guest/emulated libraries for non-essential stacks (GTK/GLib/
-    // Pango/Cairo/etc) while box64 keeps essential libc/libm/X11/GL wrapped.
-    // This is engine-internal policy, not read from host BOX64_* variables.
-    SET_BOX64ENV(prefer_emulated, 1);
+    /* applyCustomRules() may read SDL_VIDEO_GL_DRIVER from the host
+     * environment into box64env.libgl.  The embedded engine's library search
+     * and category decisions must not be host-environment controlled. */
+    if (BOX64ENV(libgl)) {
+        box_free(BOX64ENV(libgl));
+        BOX64ENV(libgl) = NULL;
+        box64env.is_libgl_overridden = 0;
+    }
     if (c.dynarec == 0 || c.dynarec == 1)
         SET_BOX64ENV(dynarec, c.dynarec);
     SET_BOX64ENV(log, c.trace ? LOG_DEBUG : LOG_NONE);
@@ -534,6 +599,12 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     context_created = 1;
     e->context = my_context;
     weft_thread_context_begin(my_context, e->generation);
+    if (c.library_policy) {
+        my_context->weft_library_policy = (void*)c.library_policy;
+        my_context->weft_library_policy_user = c.library_policy_user;
+    }
+    /* With no config callback, NewBox64Context's built-in default policy
+     * (weft_default_library_policy) remains installed. */
     my_context->no_main_elf = 1;
     my_context->fullpath = box_strdup(host_path());
     my_context->box64path = box_strdup(host_path());

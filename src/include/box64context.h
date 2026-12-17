@@ -153,6 +153,8 @@ typedef struct box64context_s {
     kh_mapsymbols_t     *uniques;       // symbols with STB_GNU_UNIQUE bindings
     void*               weft_symbol_resolver;       // embedded engine resolver hook (task 4.6)
     void*               weft_symbol_resolver_user;
+    void*               weft_library_policy;        // embedded library policy hook (task 5.3)
+    void*               weft_library_policy_user;
 
     kh_threadstack_t    *stacksizes;    // stack sizes attributes for thread (temporary)
     bridge_t            *system;        // other bridges
@@ -291,6 +293,12 @@ extern box64context_t *my_context; // global context
 
 box64context_t *NewBox64Context(int argc);
 void FreeBox64Context(box64context_t** context);
+
+/* Built-in default wrapped/emulated classification (task 5.3). Used by
+ * NewBox64Context when no engine policy hook is installed (legacy libbox64 and
+ * direct engine API without config.library_policy) and directly by NewLibrary
+ * if a context has no hook. Must match src/loader/policy.c. */
+int weft_default_library_policy(void* user, const char* path, const char* name);
 
 // Cycle log handling
 void freeCycleLog(box64context_t* ctx);
