@@ -35,12 +35,15 @@
 static int helpers_inited = 0;
 static int helpers_finied = 0;
 
+extern void weft_cleanup_register_atfork(void);
+
 EXPORTDYN
 void initAllHelpers(box64context_t* context)
 {
     if(helpers_inited)
         return;
     my_context = context;
+    weft_cleanup_register_atfork();
     #ifdef BOX32
     init_hash_helper();
     #endif
@@ -163,6 +166,13 @@ static void atfork_child_box64context(void)
     #endif
 }
 
+static pthread_once_t box64_context_atfork_once = PTHREAD_ONCE_INIT;
+
+static void box64_context_register_atfork(void)
+{
+    (void)pthread_atfork(NULL, NULL, atfork_child_box64context);
+}
+
 void custommem_reset_after_fork(void);
 extern FILE* ftrace;
 void box64_clone_lock_stdio(void)
@@ -265,7 +275,8 @@ box64context_t *NewBox64Context(int argc)
     context->argv = (char**)box_calloc(context->argc+1, sizeof(char*));
 
     init_mutexes(context);
-    pthread_atfork(NULL, NULL, atfork_child_box64context);
+    (void)pthread_once(&box64_context_atfork_once,
+                       box64_context_register_atfork);
 
     for (int i=0; i<8; ++i) context->canary[i] = 1 +  getrand(255);
     context->canary[getrand(4)] = 0;

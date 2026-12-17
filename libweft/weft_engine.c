@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,10 @@ void weft_set_log_stream(FILE* stream, char* name);
 wrapper_t weft_engine_lookup_wrapper(const char* name);
 void weft_box64_set_exit_policy(int policy);
 int weft_box64_get_exit_policy(void);
+void weft_thread_context_begin(box64context_t* context, uint64_t generation);
+void weft_thread_context_end(box64context_t* context, uint64_t generation);
+int weft_thread_emu_matches(x64emu_t* emu, box64context_t* context,
+                            uint64_t generation);
 extern FILE* ftrace;
 #if defined(DYNAREC)
 extern void reset_dynarec_native_caches(void);
@@ -89,6 +94,7 @@ typedef struct weft_callback_entry {
 
 struct weft_engine {
     int initialized;
+    uint64_t generation;
     pthread_mutex_t op_lock;
     char* library_paths;
     char* log_path;
@@ -113,6 +119,7 @@ struct weft_engine {
 
 static pthread_mutex_t g_engine_mutex = PTHREAD_MUTEX_INITIALIZER;
 static weft_engine* g_active_engine = NULL;
+static _Atomic uint64_t g_next_engine_generation = 1;
 static pthread_once_t g_engine_atfork_once = PTHREAD_ONCE_INIT;
 
 static void weft_engine_atfork_child(void)
@@ -181,6 +188,17 @@ static void setup_host_env(box64context_t* ctx)
 
 static int validate_config(const weft_engine_config* c)
 {
+    if (c->struct_size != sizeof(weft_engine_config)) {
+        weft_set_error("invalid config: struct_size=%zu (expected %zu)",
+                       c->struct_size, sizeof(weft_engine_config));
+        return 0;
+    }
+    if (c->abi_version != WEFT_ABI_VERSION) {
+        weft_set_error("invalid config: abi_version=%u (expected %u)",
+                       (unsigned)c->abi_version,
+                       (unsigned)WEFT_ABI_VERSION);
+        return 0;
+    }
     if (c->dynarec < -1 || c->dynarec > 1) {
         weft_set_error("invalid config: dynarec=%d (expected -1, 0 or 1)",
                        c->dynarec);
@@ -292,10 +310,19 @@ static x64emu_t* ensure_emu(weft_engine* e)
     if (!e || !e->initialized || !my_context)
         return NULL;
     x64emu_t* emu = thread_get_emu_no_create();
+    if (emu && !weft_thread_emu_matches(emu, my_context, e->generation)) {
+        /* Stale TLS emulator from an older engine instance (or address-reused
+         * box64context_t): destroy it before creating/binding a new one. */
+        if (thread_emu_ready())
+            thread_set_emu(NULL);
+        emu = NULL;
+    }
     if (!emu) {
         if (!thread_emu_ready())
             return NULL;
         emu = thread_get_emu();
+        if (emu && !weft_thread_emu_matches(emu, my_context, e->generation))
+            return NULL;
     }
     return emu;
 }
@@ -340,6 +367,8 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     memset(&c, 0, sizeof(c));
     c.dynarec = -1;
     c.exit_policy = WEFT_EXIT_LINUX;
+    c.struct_size = sizeof(c);
+    c.abi_version = WEFT_ABI_VERSION;
     if (cfg)
         c = *cfg;
     if (!validate_config(&c))
@@ -355,6 +384,8 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&e->op_lock, &mattr);
     pthread_mutexattr_destroy(&mattr);
+    e->generation = atomic_fetch_add_explicit(&g_next_engine_generation, 1,
+                                              memory_order_relaxed);
     e->dynarec = c.dynarec;
     e->trace = c.trace;
     e->exit_policy = c.exit_policy;
@@ -418,6 +449,10 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
         box64_pagesize = 4096;
 
     weft_load_env_defaults();
+    // Prefer guest/emulated libraries for non-essential stacks (GTK/GLib/
+    // Pango/Cairo/etc) while box64 keeps essential libc/libm/X11/GL wrapped.
+    // This is engine-internal policy, not read from host BOX64_* variables.
+    SET_BOX64ENV(prefer_emulated, 1);
     if (c.dynarec == 0 || c.dynarec == 1)
         SET_BOX64ENV(dynarec, c.dynarec);
     SET_BOX64ENV(log, c.trace ? LOG_DEBUG : LOG_NONE);
@@ -452,6 +487,7 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
         goto fail;
     }
     context_created = 1;
+    weft_thread_context_begin(my_context, e->generation);
     my_context->no_main_elf = 1;
     my_context->fullpath = box_strdup(host_path());
     my_context->box64path = box_strdup(host_path());
@@ -519,6 +555,8 @@ fail:
         void* st = e->stack_map_base ? e->stack_map_base : my_context->stack;
         size_t stsz = e->stack_map_base ? e->stack_map_size
                                         : (size_t)my_context->stacksz;
+        if (context_created)
+            weft_thread_context_end(my_context, e->generation);
         weft_fini_env_files();
 #ifndef STATICBUILD
         guest_alloc_fini();
@@ -573,6 +611,9 @@ void weft_engine_cleanup(weft_engine* e)
         if (emu)
             CallAllCleanup(emu);
         closeAllDLOpened();
+        /* Detach every other live host thread's emulator from the context
+         * being freed before the context disappears. */
+        weft_thread_context_end(my_context, e->generation);
         if (thread_emu_ready())
             thread_set_emu(NULL);  // CallThreadCleanup + FreeX64Emu + clear TLS
         weft_fini_env_files();

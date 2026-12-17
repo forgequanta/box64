@@ -2172,6 +2172,11 @@ static void atfork_child_dynarec_prot(void)
     #endif
     #endif
 }
+static pthread_once_t signal_atfork_once = PTHREAD_ONCE_INIT;
+static void register_signal_atfork_once(void)
+{
+    (void)pthread_atfork(NULL, NULL, atfork_child_dynarec_prot);
+}
 #endif
 void init_signal_helper(box64context_t* context)
 {
@@ -2214,7 +2219,7 @@ void init_signal_helper(box64context_t* context)
     pthread_once(&sigstack_key_once, sigstack_key_alloc);
 #ifdef USE_SIGNAL_MUTEX
     atfork_child_dynarec_prot();
-    pthread_atfork(NULL, NULL, atfork_child_dynarec_prot);
+    (void)pthread_once(&signal_atfork_once, register_signal_atfork_once);
 #endif
 }
 

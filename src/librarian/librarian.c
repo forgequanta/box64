@@ -529,12 +529,34 @@ library_t* GetLibMapLib(lib_t* maplib, const char* name)
     return getLib(maplib, name);
 }
 
+char* getGDKX11LibName();
+
 library_t* GetLibInternal(const char* name)
 {
     printf_dump(LOG_DEBUG, "Trying to Get \"%s\" to maplib\n", name);
     library_t* lib = getLib(my_context->maplib, name);
     if(!lib) lib = getLib(my_context->local_maplib, name);
     return lib;
+}
+
+int IsLibEmulatedWorkaround(const char* name)
+{
+    if(!name || !*name)
+        return 0;
+    library_t* lib = GetLibInternal(name);
+    return lib && lib->type == LIB_EMULATED;
+}
+
+int IsGdkX11Emulated(void)
+{
+    char* name = getGDKX11LibName();
+    return IsLibEmulatedWorkaround(name ? name : "libgdk-x11-2.0.so.0");
+}
+
+int IsGThreadEmulated(void)
+{
+    return IsLibEmulatedWorkaround("libgthread-2.0.so.0") ||
+           IsLibEmulatedWorkaround("libglib-2.0.so.0");
 }
 
 EXPORTDYN
@@ -776,13 +798,13 @@ int GetGlobalSymbolStartEndKind(lib_t *maplib, const char* name, uintptr_t* star
     }
     #ifndef STATICBUILD
     // some special case symbol, defined inside box64 itself
-    if(!box64_is32bits &&!strcmp(name, "gdk_display") && !BOX64ENV(nogtk)) {
+    if(!box64_is32bits &&!strcmp(name, "gdk_display") && !BOX64ENV(nogtk) && !IsGdkX11Emulated()) {
         *start = (uintptr_t)my_GetGTKDisplay();
         *end = *start+sizeof(void*);
         printf_log(LOG_INFO, "Using global gdk_display for gdk-x11 (%p:%p)\n", start, *(void**)start);
         return 1;
     }
-    if(!box64_is32bits && !strcmp(name, "g_threads_got_initialized") && !BOX64ENV(nogtk)) {
+    if(!box64_is32bits && !strcmp(name, "g_threads_got_initialized") && !BOX64ENV(nogtk) && !IsGThreadEmulated()) {
         *start = (uintptr_t)my_GetGthreadsGotInitialized();
         *end = *start+sizeof(int);
         printf_log(LOG_INFO, "Using global g_threads_got_initialized for gthread2 (%p:%p)\n", start, *(void**)start);
@@ -862,14 +884,14 @@ int GetGlobalWeakSymbolStartEndKind(lib_t *maplib, const char* name, uintptr_t* 
     }
     #ifndef STATICBUILD
     // some special case symbol, defined inside box64 itself
-    if(!box64_is32bits && !strcmp(name, "gdk_display") && !BOX64ENV(nogtk)) {
+    if(!box64_is32bits && !strcmp(name, "gdk_display") && !BOX64ENV(nogtk) && !IsGdkX11Emulated()) {
         *start = (uintptr_t)my_GetGTKDisplay();
         *end = *start+sizeof(void*);
         if(elfsym) *elfsym = NULL;
         printf_log(LOG_INFO, "Using global gdk_display for gdk-x11 (%p:%p)\n", start, *(void**)start);
         return 1;
     }
-    if(!box64_is32bits && !strcmp(name, "g_threads_got_initialized") && !BOX64ENV(nogtk)) {
+    if(!box64_is32bits && !strcmp(name, "g_threads_got_initialized") && !BOX64ENV(nogtk) && !IsGThreadEmulated()) {
         *start = (uintptr_t)my_GetGthreadsGotInitialized();
         *end = *start+sizeof(int);
         if(elfsym) *elfsym = NULL;

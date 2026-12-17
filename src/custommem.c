@@ -3498,6 +3498,11 @@ static void atfork_child_custommem(void)
     // (re)init mutex if it was lock before the fork
     init_mutexes();
 }
+static pthread_once_t custommem_atfork_once = PTHREAD_ONCE_INIT;
+static void register_custommem_atfork_once(void)
+{
+    (void)pthread_atfork(NULL, NULL, atfork_child_custommem);
+}
 void custommem_reset_after_fork(void)
 {
     atfork_child_custommem();
@@ -3635,7 +3640,8 @@ void init_custommem_helper(box64context_t* ctx)
     lockaddress = kh_init(lockaddress);
     rbt_dynmem = rbtree_init("rbt_dynmem");
 #endif
-    pthread_atfork(NULL, NULL, atfork_child_custommem);
+    (void)pthread_once(&custommem_atfork_once,
+                       register_custommem_atfork_once);
     // init mapallmem list
     mapallmem = rbtree_init("mapallmem");
     // Load current MMap

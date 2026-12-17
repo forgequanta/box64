@@ -29,6 +29,9 @@ int AddNeededLib(lib_t* maplib, int local, int bindnow, int deepbind, needed_lib
 void RemoveNeededLib(lib_t* maplib, int local, needed_libs_t* needed, box64context_t* box64, x64emu_t* emu);
 library_t* GetLibMapLib(lib_t* maplib, const char* name);
 library_t* GetLibInternal(const char* name);
+int IsLibEmulatedWorkaround(const char* name);
+int IsGdkX11Emulated(void);
+int IsGThreadEmulated(void);
 void promoteLocalLibGlobal(library_t* lib);
 int isLibLocal(library_t* lib);
 uintptr_t FindGlobalSymbol(lib_t *maplib, const char* name, int version, const char* vername, int veropt);

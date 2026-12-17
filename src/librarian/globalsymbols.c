@@ -12,6 +12,7 @@
 #include "callback.h"
 #include "box64context.h"
 #include "librarian.h"
+#include "library_private.h"
 #include "library.h"
 #include "globalsymbols.h"
 
@@ -59,10 +60,16 @@ void** my_GetGTKDisplay()
     
     char* name = getGDKX11LibName();
     library_t * lib = GetLibInternal(name?name:"libgdk-x11-2.0.so.0");
-    if(!lib) return &gdk_display;   // mmm, that will crash later probably
-    void* s = dlsym(GetHandle(lib), "gdk_display");
+    if(!lib || lib->type != LIB_WRAPPED)
+        return &gdk_display;
+    void* handle = GetHandle(lib);
+    if(!handle)
+        return &gdk_display;
+    void* s = dlsym(handle, "gdk_display");
+    if(!s)
+        return &gdk_display;
     gdk_display = *(void**)s;
-    return s;
+    return (void**)s;
 }
 
 void my_checkGlobalGdkDisplay()
