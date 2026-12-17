@@ -3063,6 +3063,204 @@ uint32_t getProtection_fast(uintptr_t addr)
     return ret;
 }
 
+static int weft_os_page_prot(uintptr_t page, int* out_prot)
+{
+    FILE* f = fopen("/proc/self/maps", "r");
+    char line[512];
+    if(!f)
+        return 0;
+    while(fgets(line, sizeof(line), f)) {
+        unsigned long start = 0, end = 0;
+        char perms[8] = {0};
+        if(sscanf(line, "%lx-%lx %7s", &start, &end, perms) == 3 &&
+           page >= (uintptr_t)start && page < (uintptr_t)end) {
+            int prot = 0;
+            if(perms[0] == 'r') prot |= PROT_READ;
+            if(perms[1] == 'w') prot |= PROT_WRITE;
+            if(perms[2] == 'x') prot |= PROT_EXEC;
+            *out_prot = prot;
+            fclose(f);
+            return 1;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+/* Caller holds mutex_mmap + mutex_prot. */
+static int weft_tree_host_prot(uintptr_t page, uint32_t* out_tree,
+                               int* out_host)
+{
+    uint32_t tree = rb_get(memprot, page);
+    int host = (int)(tree & ~PROT_CUSTOM);
+    if(!(host & (PROT_READ | PROT_WRITE | PROT_EXEC))) {
+        if(!weft_os_page_prot(page, &host))
+            return 0;
+    }
+    if(out_tree)
+        *out_tree = tree;
+    if(out_host)
+        *out_host = host;
+    return 1;
+}
+
+/* Controlled cross-page guest write under box64 lock order
+ * mutex_mmap -> mutex_prot. Original box64 protection flags (including
+ * PROT_CUSTOM/PROT_DYNAREC/PROT_NEVERCLEAN) and memprot_guest are preserved;
+ * only host pages already inspected/changed are rolled back or restored. */
+int weft_controlled_write(uintptr_t addr, const void* src, size_t len)
+{
+    if(!len)
+        return 1;
+    if(!addr || !src || addr + len < addr)
+        return 0;
+    uintptr_t ps = box64_pagesize ? box64_pagesize : 4096;
+    if((ps & (ps - 1)) != 0 || addr + len - 1 < addr)
+        return 0;
+    uintptr_t first = ALIGN_DOWN(addr);
+    uintptr_t last = ALIGN_DOWN(addr + len - 1);
+    size_t count = (size_t)((last - first) / ps) + 1;
+    if(count > 1024 || !memprot)
+        return 0;
+    uint32_t* old_tree = (uint32_t*)calloc(count, sizeof(uint32_t));
+    int* old_host = (int*)calloc(count, sizeof(int));
+    int* changed = (int*)calloc(count, sizeof(int));
+    if(!old_tree || !old_host || !changed) {
+        free(old_tree);
+        free(old_host);
+        free(changed);
+        return 0;
+    }
+    size_t inspected = 0;
+    size_t i;
+    int ok = 1;
+
+    lockMmapMutex();
+    LOCK_PROT();
+    for(i = 0; i < count; ++i) {
+        uintptr_t page = first + i * ps;
+        if(!weft_tree_host_prot(page, &old_tree[i], &old_host[i])) {
+            ok = 0;
+            break;
+        }
+        inspected = i + 1;
+        if(!(old_host[i] & PROT_WRITE)) {
+            int tmp = old_host[i] | PROT_READ | PROT_WRITE;
+            if(mprotect((void*)page, ps, tmp) != 0) {
+                ok = 0;
+                break;
+            }
+            changed[i] = 1;
+        }
+    }
+    if(ok)
+        memcpy((void*)addr, src, len);
+    /* Roll back/restore only pages actually inspected and changed. */
+    for(size_t j = inspected; j > 0; --j) {
+        size_t idx = j - 1;
+        uintptr_t page = first + idx * ps;
+        if(changed[idx]) {
+            if(mprotect((void*)page, ps, old_host[idx]) != 0)
+                ok = 0;
+            changed[idx] = 0;
+        }
+    }
+    /* memprot tree flags and memprot_guest were never modified; verify/keep
+     * exact original tree value for inspected pages (no PROT_CUSTOM loss). */
+    for(i = 0; i < inspected; ++i) {
+        uintptr_t page = first + i * ps;
+        if(rb_get(memprot, page) != old_tree[i])
+            rb_set(memprot, page, page + ps, old_tree[i]);
+    }
+    UNLOCK_PROT();
+    unlockMmapMutex();
+    free(old_tree);
+    free(old_host);
+    free(changed);
+    return ok;
+}
+
+int weft_controlled_set_protection(uintptr_t addr, size_t len, int prot)
+{
+    if(!len)
+        return 1;
+    if(addr + len < addr || !memprot)
+        return 0;
+    uintptr_t ps = box64_pagesize ? box64_pagesize : 4096;
+    uintptr_t first = ALIGN_DOWN(addr);
+    uintptr_t last = ALIGN_DOWN(addr + len - 1);
+    size_t count = (size_t)((last - first) / ps) + 1;
+    if(count > 1024)
+        return 0;
+    uint32_t* old_tree = (uint32_t*)calloc(count, sizeof(uint32_t));
+    uint32_t* new_tree = (uint32_t*)calloc(count, sizeof(uint32_t));
+    int* old_host = (int*)calloc(count, sizeof(int));
+    int* changed = (int*)calloc(count, sizeof(int));
+    if(!old_tree || !new_tree || !old_host || !changed) {
+        free(old_tree);
+        free(new_tree);
+        free(old_host);
+        free(changed);
+        return 0;
+    }
+    int host_prot = prot & ~PROT_CUSTOM;
+    size_t inspected = 0;
+    size_t i;
+    int ok = 1;
+    lockMmapMutex();
+    LOCK_PROT();
+    for(i = 0; i < count; ++i) {
+        uintptr_t page = first + i * ps;
+        if(!weft_tree_host_prot(page, &old_tree[i], &old_host[i])) {
+            ok = 0;
+            break;
+        }
+        new_tree[i] = (uint32_t)host_prot | (old_tree[i] & PROT_CUSTOM);
+        inspected = i + 1;
+        if(mprotect((void*)page, ps, host_prot) != 0) {
+            ok = 0;
+            break;
+        }
+        changed[i] = 1;
+    }
+    if(ok) {
+        for(i = 0; i < inspected; ++i) {
+            uintptr_t page = first + i * ps;
+            rb_set(memprot, page, page + ps, new_tree[i]);
+        }
+        if(memprot_guest && box64_pagesize > X86_PAGE_SIZE) {
+            uintptr_t gstart = addr & ~(uintptr_t)(X86_PAGE_SIZE - 1);
+            uintptr_t gend = (addr + len + X86_PAGE_SIZE - 1) &
+                             ~(uintptr_t)(X86_PAGE_SIZE - 1);
+            rb_set(memprot_guest, gstart, gend,
+                   (uint32_t)host_prot & ~PROT_CUSTOM);
+        }
+    } else {
+        for(size_t j = inspected; j > 0; --j) {
+            size_t idx = j - 1;
+            if(changed[idx]) {
+                uintptr_t page = first + idx * ps;
+                (void)mprotect((void*)page, ps, old_host[idx]);
+            }
+        }
+    }
+    UNLOCK_PROT();
+    unlockMmapMutex();
+    free(old_tree);
+    free(new_tree);
+    free(old_host);
+    free(changed);
+    return ok;
+}
+
+int weft_controlled_get_protection(uintptr_t addr, int* out_prot)
+{
+    if(!out_prot || !memprot)
+        return 0;
+    *out_prot = (int)getProtection(addr);
+    return 1;
+}
+
 int getMmapped(uintptr_t addr)
 {
     return (rb_get(mapallmem, addr)&MEM_MMAP) == MEM_MMAP;

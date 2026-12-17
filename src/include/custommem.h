@@ -154,6 +154,14 @@ int guest_brk_set(uintptr_t addr, uintptr_t* ret);
 uintptr_t guest_syscall_brk(uintptr_t addr);
 void* guest_sbrk(intptr_t inc);
 void loadProtectionFromMap(void);
+
+/* Embedded Weft controlled guest-memory write (task 5.5): temporarily makes
+ * every host page covering [addr, addr+len) writable, copies src, restores
+ * original host permissions, and synchronizes box64's memprot tree. Returns 1
+ * on success, 0 on failure (with already-modified pages rolled back). */
+int weft_controlled_write(uintptr_t addr, const void* src, size_t len);
+int weft_controlled_set_protection(uintptr_t addr, size_t len, int prot);
+int weft_controlled_get_protection(uintptr_t addr, int* out_prot);
 #ifdef DYNAREC
 void protectDB(uintptr_t addr, size_t size);
 void protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref);

@@ -205,6 +205,26 @@ static void setup_host_env(box64context_t* ctx)
         ctx->envv[i] = box_strdup(environ[i]);
 }
 
+static int weft_engine_guest_write(void* user, uintptr_t addr,
+                                   const void* src, size_t len)
+{
+    (void)user;
+    return weft_controlled_write(addr, src, len);
+}
+
+static int weft_engine_set_protection(void* user, uintptr_t addr, size_t len,
+                                      int prot)
+{
+    (void)user;
+    return weft_controlled_set_protection(addr, len, prot);
+}
+
+static int weft_engine_get_protection(void* user, uintptr_t addr, int* out_prot)
+{
+    (void)user;
+    return weft_controlled_get_protection(addr, out_prot);
+}
+
 static int validate_config(const weft_engine_config* c)
 {
     if (c->struct_size != sizeof(weft_engine_config)) {
@@ -602,6 +622,13 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     if (c.library_policy) {
         my_context->weft_library_policy = (void*)c.library_policy;
         my_context->weft_library_policy_user = c.library_policy_user;
+    }
+    if (c.memory_ops &&
+        c.memory_ops->struct_size >= sizeof(weft_engine_memory_ops)) {
+        c.memory_ops->user = my_context;
+        c.memory_ops->write_guest = weft_engine_guest_write;
+        c.memory_ops->set_protection = weft_engine_set_protection;
+        c.memory_ops->get_protection = weft_engine_get_protection;
     }
     /* With no config callback, NewBox64Context's built-in default policy
      * (weft_default_library_policy) remains installed. */
