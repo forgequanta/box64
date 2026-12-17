@@ -581,6 +581,13 @@ static int FindR64COPYRel(elfheader_t* h, const char* name, uintptr_t *offs, uin
 
 extern void dl_set_error(const char* msg);
 extern int dl_has_error(void);
+extern void dl_clear_error(void);
+
+/* Task 4.6: distinguishes an unresolved lazy PLT abort from recoverable guest
+ * libdl failures (dlsym/dlopen) that may leave a box64 dl error pending while
+ * guest execution continues normally. Only PltResolver64's missing-symbol
+ * abort sets this, and weft_engine_call consumes it around DynaCall. */
+__thread int weft_plt_unresolved_abort = 0;
 
 static int weft_reloc_symbol_kind(const Elf64_Sym* sym, int reloc_type)
 {
@@ -2296,7 +2303,12 @@ EXPORT void PltResolver64(x64emu_t* emu)
     }
     if (!offs) {
         printf_log(LOG_NONE, "Error: PltResolver: Symbol %s%s(%sver %d: %s%s%s) not found, cannot apply R_X86_64_JUMP_SLOT %p in %s (local_maplib=%p, global maplib=%p, deepbind=%d)\n", (bind==STB_LOCAL)?"Local ":((bind==STB_WEAK)?"Weak ":""), symname, veropt?"opt":"", version, symname, vername?"@":"", vername?vername:"", p, (h && h->name)?h->name:"???", local_maplib, my_context->maplib, deepbind);
+        /* This abort is fatal for the current guest execution. Replace any
+         * recoverable earlier dl diagnostic so dlerror names the lazy symbol,
+         * and mark the abort for weft_engine_call. */
+        dl_clear_error();
         weft_set_missing_symbol_error(symname, (h && h->name)?h->name:"???");
+        weft_plt_unresolved_abort = 1;
         emu->quit = 1;
         R_RIP = 0; //stop....
         return;

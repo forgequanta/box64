@@ -77,6 +77,28 @@ void fpu_fbld(x64emu_t* emu, uint8_t* s) {
 #define FPU_t mmx87_regs_t
 #define BIAS80 16383
 #define BIAS64 1023
+
+static uint64_t fpu_read_le64_bytes(const unsigned char* p)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+static uint16_t fpu_read_le16_bytes(const unsigned char* p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static longdouble_t fpu_raw_from_bytes(const void* raw)
+{
+    const unsigned char* p = (const unsigned char*)raw;
+    longdouble_t out;
+    out.l.lower = fpu_read_le64_bytes(p);
+    out.l.upper = fpu_read_le16_bytes(p + 8);
+    return out;
+}
 // MinGW/wowbox64 builds may lack feraiseexcept; make it a no-op there.
 static inline void box64_feraise(int flags)
 {
@@ -254,7 +276,6 @@ long double fpu_ld80_to_ld(const longdouble_t* ld)
     return sign ? -v : v;
 }
 
-#ifndef HAVE_LD80BITS
 static int fpu_ld80_precision_bits(x64emu_t* emu)
 {
     switch (emu->cw.f.C87_PC) {
@@ -378,6 +399,31 @@ static void fpu_ld80_encode(longdouble_t* out, long double v, int rounding, int 
     out->l.lower = mant;
     out->l.upper = sign | (uint16_t)biased;
 }
+
+#ifdef HAVE_LD80BITS
+/* Numeric conversion between packed x87 80-bit fields and host long double.
+ * This deliberately does not inspect/assume host long double byte layout or
+ * padding: values are converted through standard math/scaling primitives.
+ * Host long double NaNs become canonical x87 qNaN payloads on this path. */
+static long double fpu_raw_to_host_ld(const longdouble_t* raw)
+{
+    return fpu_ld80_to_ld(raw);
+}
+
+static void fpu_host_ld_to_raw(longdouble_t* raw, long double v)
+{
+    if (isnan(v)) {
+        raw->l.lower = 0xC000000000000000ULL;
+        raw->l.upper = (uint16_t)((signbit(v) ? 0x8000u : 0u) | 0x7FFFu);
+        return;
+    }
+    if (isinf(v)) {
+        raw->l.lower = 0x8000000000000000ULL;
+        raw->l.upper = (uint16_t)((signbit(v) ? 0x8000u : 0u) | 0x7FFFu);
+        return;
+    }
+    fpu_ld80_encode(raw, v, ROUND_Nearest, 64);
+}
 #endif
 
 long double fpu_st_get_ld(x64emu_t* emu, int i)
@@ -398,14 +444,18 @@ long double fpu_st_get_ld(x64emu_t* emu, int i)
 void fpu_st_get_raw(x64emu_t* emu, int i, longdouble_t* raw)
 {
     memset(raw, 0, sizeof(*raw));
+#ifdef HAVE_LD80BITS
     if (fpu_ld80_raw_valid(emu, i)) {
-        *raw = STld(i).ld;
+        fpu_host_ld_to_raw(raw, STld(i).ld);
         return;
     }
-#ifdef HAVE_LD80BITS
-    long double v = (long double)ST(i).d;
-    memcpy(raw, &v, 10);
+    fpu_host_ld_to_raw(raw, (long double)ST(i).d);
 #else
+    if (fpu_ld80_raw_valid(emu, i)) {
+        raw->l.lower = STld(i).ld.l.lower;
+        raw->l.upper = STld(i).ld.l.upper;
+        return;
+    }
     D2LD(&ST(i).d, raw);
 #endif
 }
@@ -413,8 +463,17 @@ void fpu_st_get_raw(x64emu_t* emu, int i, longdouble_t* raw)
 void fpu_st_set_ld(x64emu_t* emu, int i, long double v)
 {
 #ifdef HAVE_LD80BITS
-    STld(i).ld = v;
-    ST(i).d = (double)v;
+    int precision = fpu_ld80_precision_bits(emu);
+    if (!isnan(v) && !isinf(v) && precision < 64) {
+        longdouble_t encoded;
+        memset(&encoded, 0, sizeof(encoded));
+        fpu_ld80_encode(&encoded, v, emu->cw.f.C87_RD, precision);
+        STld(i).ld = fpu_raw_to_host_ld(&encoded);
+        ST(i).d = (double)STld(i).ld;
+    } else {
+        STld(i).ld = v;
+        ST(i).d = (double)v;
+    }
     STld(i).uref = ST(i).q;
 #else
     if (BOX64ENV(x87_no80bits)) {
@@ -471,10 +530,12 @@ void fpu_st_set_double(x64emu_t* emu, int i, double v)
 
 void fpu_st_set_raw(x64emu_t* emu, int i, const void* raw)
 {
-    memcpy(&STld(i).ld, raw, 10);
+    longdouble_t tmp = fpu_raw_from_bytes(raw);
 #ifdef HAVE_LD80BITS
+    STld(i).ld = fpu_raw_to_host_ld(&tmp);
     ST(i).d = (double)STld(i).ld;
 #else
+    STld(i).ld = tmp;
     if (BOX64ENV(x87_no80bits))
         LD2D(&STld(i), &ST(i).d);
     else
@@ -486,10 +547,14 @@ void fpu_st_set_raw(x64emu_t* emu, int i, const void* raw)
 
 void fpu_st_set_indefinite(x64emu_t* emu, int i)
 {
-    ST(i).q = X87_REAL_INDEFINITE_DOUBLE;
 #ifdef HAVE_LD80BITS
-    STld(i).ld = -NAN;
+    longdouble_t raw;
+    raw.l.lower = 0xC000000000000000ULL;
+    raw.l.upper = 0xFFFF;
+    ST(i).q = X87_REAL_INDEFINITE_DOUBLE;
+    STld(i).ld = fpu_raw_to_host_ld(&raw);
 #else
+    ST(i).q = X87_REAL_INDEFINITE_DOUBLE;
     STld(i).ld.l.lower = 0xC000000000000000ULL;
     STld(i).ld.l.upper = 0xFFFF;
 #endif
@@ -629,45 +694,31 @@ long double LD2localLD(void* ld)
 
 const char* PrintLD(void* ld, const char* prefix)
 {
-    #pragma pack(push, 1)
-    struct {
-        FPU_t f;
-        int16_t b;
-    } val;
-    #pragma pack(pop)
-    memcpy(&val, ld, 10);
+    longdouble_t val = fpu_raw_from_bytes(ld);
     static char buf[64];
-    snprintf(buf, sizeof(buf), "%s%04x %016" PRIx64 "", prefix?prefix:"", val.b, val.f.q);
+    snprintf(buf, sizeof(buf), "%s%04x %016" PRIx64 "", prefix?prefix:"", val.l.upper, val.l.lower);
     return buf;
 }
 
 int full_ld_fprem(x64emu_t* emu)
 {
-    #pragma pack(push, 1)
-    struct {
-        FPU_t f;
-        int16_t b;
-    } a;
-    struct {
-        FPU_t f;
-        int16_t b;
-    } b;
-    #pragma pack(pop)
-    memcpy(&a, &STld(0).ld, sizeof(a));
-    memcpy(&b, &STld(1).ld, sizeof(b));
-    if((a.b&0x8000) || (b.b&0x8000))
+    longdouble_t a;
+    longdouble_t b;
+    fpu_st_get_raw(emu, 0, &a);
+    fpu_st_get_raw(emu, 1, &b);
+    if((a.l.upper&0x8000) || (b.l.upper&0x8000))
         return 0;   // one value is negative, abort (not that if both values are engative, it should be doable, but not handled for now)
-    if((a.b==0x7fff) || (b.b==0x7fff))
+    if((a.l.upper==0x7fff) || (b.l.upper==0x7fff))
         return 0;   // one value is inf or nan, abort
-    if(!a.b || !b.b)
+    if(!a.l.upper || !b.l.upper)
         return 0;   // one value is denormal, abort
-    if((a.b<BIAS80) || (b.b<BIAS80) ||  (a.b>=b.b))
+    if((a.l.upper<BIAS80) || (b.l.upper<BIAS80) ||  (a.l.upper>=b.l.upper))
         return 0;   // only case corectly computed is when a mod b = a becasue b is bigger than a, and the value is big already
     //ST0 will not change in that case...
     emu->sw.f.F87_C2 = 0;
-    emu->sw.f.F87_C1 = a.f.q & 1;
-    emu->sw.f.F87_C3 = (a.f.q >> 1) & 1;
-    emu->sw.f.F87_C0 = (a.f.q >> 2) & 1;
+    emu->sw.f.F87_C1 = a.l.lower & 1;
+    emu->sw.f.F87_C3 = (a.l.lower >> 1) & 1;
+    emu->sw.f.F87_C0 = (a.l.lower >> 2) & 1;
     return 1;
 }
 

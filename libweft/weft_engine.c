@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include "debug.h"
@@ -65,13 +64,13 @@ void weft_reset_all_helpers(void);
 void weft_load_env_defaults(void);
 void weft_initialize_system_info(void);
 void weft_set_log_stream(FILE* stream, char* name);
-wrapper_t weft_engine_lookup_wrapper(const char* name);
 void weft_box64_set_exit_policy(int policy);
 int weft_box64_get_exit_policy(void);
 void weft_thread_context_begin(box64context_t* context, uint64_t generation);
 void weft_thread_context_end(box64context_t* context, uint64_t generation);
 int weft_thread_emu_matches(x64emu_t* emu, box64context_t* context,
                             uint64_t generation);
+extern __thread int weft_plt_unresolved_abort;
 extern FILE* ftrace;
 #if defined(DYNAREC)
 extern void reset_dynarec_native_caches(void);
@@ -89,13 +88,22 @@ typedef struct weft_callback_entry {
     uintptr_t bridge;
     uint32_t token;
     int valid;
-    wrapper_t fallback;
 } weft_callback_entry_t;
 
 struct weft_engine {
     int initialized;
     uint64_t generation;
+    /* box64 context owned by this engine generation.  Kept separately from
+     * the box64 global so reentrant/restore validation can detect a stale or
+     * replaced context instead of operating on another generation. */
+    box64context_t* context;
     pthread_mutex_t op_lock;
+    /* Serializes engine-call/callback bridge quiesce against cleanup. */
+    pthread_mutex_t lifecycle_lock;
+    pthread_cond_t lifecycle_cond;
+    int callback_shutting_down;
+    int active_calls;
+    int active_callbacks;
     char* library_paths;
     char* log_path;
     int dynarec;
@@ -135,6 +143,11 @@ static void weft_engine_atfork_child(void)
         pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
         pthread_mutex_init(&e->op_lock, &attr);
         pthread_mutexattr_destroy(&attr);
+        /* Vanished threads cannot be waited for in the fork child. */
+        pthread_mutex_init(&e->lifecycle_lock, NULL);
+        pthread_cond_init(&e->lifecycle_cond, NULL);
+        e->active_calls = 0;
+        e->active_callbacks = 0;
     }
 }
 
@@ -144,6 +157,11 @@ static void weft_engine_register_atfork(void)
 }
 static const char* const WEFT_GUEST_NAME = "weft";
 static __thread char weft_tls_error[512];
+/* Per-thread nesting depth of weft_engine_call.  Extended emulator state
+ * (segments/TLS/fork flags/signal deferral/etc.) is snapshot/restored only for
+ * nested calls (depth > 0); top-level guest mutations persist across host
+ * calls as part of the guest process state. */
+static __thread int weft_call_depth = 0;
 
 static void weft_set_error(const char* fmt, ...)
 {
@@ -305,12 +323,27 @@ static int apply_guest_stack_size(weft_engine* e, box64context_t* ctx,
     return 0;
 }
 
+static int weft_engine_emu_context_valid(weft_engine* e, x64emu_t* emu)
+{
+    box64context_t* ctx;
+    if (!e || !emu)
+        return 0;
+    ctx = e->context;
+    if (!ctx || my_context != ctx || emu->context != ctx)
+        return 0;
+    return weft_thread_emu_matches(emu, ctx, e->generation);
+}
+
 static x64emu_t* ensure_emu(weft_engine* e)
 {
-    if (!e || !e->initialized || !my_context)
+    box64context_t* ctx;
+    if (!e || !e->initialized || !e->context || !my_context)
+        return NULL;
+    ctx = e->context;
+    if (my_context != ctx)
         return NULL;
     x64emu_t* emu = thread_get_emu_no_create();
-    if (emu && !weft_thread_emu_matches(emu, my_context, e->generation)) {
+    if (emu && !weft_thread_emu_matches(emu, ctx, e->generation)) {
         /* Stale TLS emulator from an older engine instance (or address-reused
          * box64context_t): destroy it before creating/binding a new one. */
         if (thread_emu_ready())
@@ -321,7 +354,7 @@ static x64emu_t* ensure_emu(weft_engine* e)
         if (!thread_emu_ready())
             return NULL;
         emu = thread_get_emu();
-        if (emu && !weft_thread_emu_matches(emu, my_context, e->generation))
+        if (!emu || !weft_engine_emu_context_valid(e, emu))
             return NULL;
     }
     return emu;
@@ -331,8 +364,11 @@ static void free_callback_entries(weft_engine* e)
 {
     weft_callback_entry_t* p = e->callbacks;
     e->callbacks = NULL;
-    e->callback_dispatch = NULL;
-    e->callback_dispatch_user = NULL;
+    __atomic_store_n(&e->callback_dispatch,
+                     (weft_engine_callback_dispatch_fn)NULL,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&e->callback_dispatch_user, (void*)NULL,
+                     __ATOMIC_RELEASE);
     while (p) {
         weft_callback_entry_t* next = p->next;
         __atomic_store_n(&p->valid, 0, __ATOMIC_RELEASE);
@@ -384,6 +420,11 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&e->op_lock, &mattr);
     pthread_mutexattr_destroy(&mattr);
+    pthread_mutex_init(&e->lifecycle_lock, NULL);
+    pthread_cond_init(&e->lifecycle_cond, NULL);
+    e->callback_shutting_down = 0;
+    e->active_calls = 0;
+    e->active_callbacks = 0;
     e->generation = atomic_fetch_add_explicit(&g_next_engine_generation, 1,
                                               memory_order_relaxed);
     e->dynarec = c.dynarec;
@@ -402,6 +443,8 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
         pthread_mutex_unlock(&g_engine_mutex);
         weft_set_error("weft_engine_init: engine is already initialized (single-instance)");
         pthread_mutex_destroy(&e->op_lock);
+        pthread_mutex_destroy(&e->lifecycle_lock);
+        pthread_cond_destroy(&e->lifecycle_cond);
         box_free(e->library_paths);
         box_free(e->log_path);
         box_free(e);
@@ -416,6 +459,8 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
             weft_set_error("weft_engine_init: cannot open log_path \"%s\": %s",
                            e->log_path, strerror(saved_errno));
             pthread_mutex_destroy(&e->op_lock);
+            pthread_mutex_destroy(&e->lifecycle_lock);
+            pthread_cond_destroy(&e->lifecycle_cond);
             box_free(e->library_paths);
             box_free(e->log_path);
             box_free(e);
@@ -487,6 +532,7 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
         goto fail;
     }
     context_created = 1;
+    e->context = my_context;
     weft_thread_context_begin(my_context, e->generation);
     my_context->no_main_elf = 1;
     my_context->fullpath = box_strdup(host_path());
@@ -551,6 +597,7 @@ fail:
         // embedded state is cleared and no handler was left behind.
         fini_signal_helper();
     }
+    e->context = NULL;
     if (my_context) {
         void* st = e->stack_map_base ? e->stack_map_base : my_context->stack;
         size_t stsz = e->stack_map_base ? e->stack_map_size
@@ -586,6 +633,8 @@ fail:
     g_active_engine = NULL;
     pthread_mutex_unlock(&g_engine_mutex);
     pthread_mutex_destroy(&e->op_lock);
+    pthread_mutex_destroy(&e->lifecycle_lock);
+    pthread_cond_destroy(&e->lifecycle_cond);
     box_free(e->library_paths);
     box_free(e->log_path);
     box_free(e);
@@ -601,8 +650,17 @@ void weft_engine_cleanup(weft_engine* e)
         pthread_mutex_unlock(&g_engine_mutex);
         return;
     }
-    int was_init = e->initialized;
+    /* Block new engine calls/bridge dispatches immediately and wait for all
+     * in-flight guest calls and callback bridge invocations to leave before
+     * tearing down the box64 context or freeing callback records. */
+    int was_init;
+    pthread_mutex_lock(&e->lifecycle_lock);
+    was_init = e->initialized;
     e->initialized = 0;
+    e->callback_shutting_down = 1;
+    while (e->active_calls > 0 || e->active_callbacks > 0)
+        pthread_cond_wait(&e->lifecycle_cond, &e->lifecycle_lock);
+    pthread_mutex_unlock(&e->lifecycle_lock);
 
     if (was_init && my_context) {
         x64emu_t* emu = thread_get_emu_no_create();
@@ -610,6 +668,7 @@ void weft_engine_cleanup(weft_engine* e)
             emu = thread_get_emu();
         if (emu)
             CallAllCleanup(emu);
+        e->context = NULL;
         closeAllDLOpened();
         /* Detach every other live host thread's emulator from the context
          * being freed before the context disappears. */
@@ -649,6 +708,8 @@ void weft_engine_cleanup(weft_engine* e)
     g_active_engine = NULL;
     pthread_mutex_unlock(&g_engine_mutex);
     pthread_mutex_destroy(&e->op_lock);
+    pthread_mutex_destroy(&e->lifecycle_lock);
+    pthread_cond_destroy(&e->lifecycle_cond);
     box_free(e->library_paths);
     box_free(e->log_path);
     box_free(e);
@@ -796,6 +857,14 @@ typedef struct weft_saved_emu {
     emu_flags_t flags;
     int quit;
     int error;
+    int fork;
+    int exit;
+    forkpty_t* forkpty_info;
+    int type;
+    uint8_t sud_enabled;
+    uint8_t* sud_selector;
+    uintptr_t sud_offset;
+    uintptr_t sud_len;
     // Full x87/MMX and MXCSR state so nested weft_engine_call invocations do
     // not corrupt an outer guest call's floating-point context.
     mmx87_regs_t x87[8];
@@ -810,7 +879,387 @@ typedef struct weft_saved_emu {
     fpu_ll_t fpu_ll[8];
     uint64_t fpu_tags;
     uintptr_t old_ip;
+    int dummy1;
+    uint64_t scratch[N_SCRATCH];
+    // Segments and TLS.  tls_data_base is captured before the nested call so
+    // restore can detect and migrate outer FS/GS bases when an inner TLS
+    // resize replaces (and frees) the saved tlsdata block.
+    uint16_t segs[6];
+    uint16_t dummy_seg6, dummy_seg7;
+    uintptr_t segs_offs[6];
+    base_segment_t segldt[16];
+    base_segment_t seggdt[16];
+    tlsdatasize_t* tlsdata;
+    uintptr_t tls_data_base;
+#if defined(RV64) || defined(PPC64LE)
+    uintptr_t xSPSave;
+    uintptr_t old_savedsp;
+#endif
+#ifdef HAVE_TRACE
+    sse_regs_t old_xmm[16];
+    sse_regs_t old_ymm[16];
+    reg64_t oldregs[16];
+    uintptr_t prev2_ip;
+#endif
+#ifdef _WIN32
+    uint64_t win64_teb;
+#endif
+#ifdef BOX64EC
+    uintptr_t callret_stack;
+    uintptr_t callret_sp;
+    uintptr_t callret_sp_top;
+    size_t callret_size;
+    uintptr_t jit_frame;
+    uint32_t live_mxcsr;
+    uint32_t live_fpcr;
+    uint32_t live_fpsr;
+#endif
+#ifndef _WIN32
+    // Outer deferred-signal snapshot; the nested call gets an isolated queue.
+    sig_atomic_t critical_section;
+    sig_atomic_t deferred_signal_processing;
+    sig_atomic_t deferred_signal_count;
+    sig_atomic_t deferred_signal_pending[MAX_SIGNAL + 1];
+    siginfo_t deferred_siginfo[MAX_SIGNAL + 1];
+#endif
 } weft_saved_emu_t;
+
+static void weft_emu_state_save(const x64emu_t* emu, weft_saved_emu_t* s)
+{
+    memcpy(s->regs, emu->regs, sizeof(s->regs));
+    s->ip = emu->ip;
+    s->eflags = emu->eflags;
+    s->df = emu->df;
+    s->op1 = emu->op1;
+    s->op2 = emu->op2;
+    s->res = emu->res;
+    memcpy(s->ymm256, emu->ymm256, sizeof(s->ymm256));
+    s->flags = emu->flags;
+    s->quit = emu->quit;
+    s->error = emu->error;
+    s->fork = emu->fork;
+    s->exit = emu->exit;
+    s->forkpty_info = emu->forkpty_info;
+    s->type = emu->type;
+    s->sud_enabled = emu->sud_enabled;
+    s->sud_selector = emu->sud_selector;
+    s->sud_offset = emu->sud_offset;
+    s->sud_len = emu->sud_len;
+    memcpy(s->x87, emu->x87, sizeof(s->x87));
+    memcpy(s->mmx, emu->mmx, sizeof(s->mmx));
+    s->sw = emu->sw;
+    s->top = emu->top;
+    s->fpu_stack = emu->fpu_stack;
+    s->cw = emu->cw;
+    s->dummy_cw = emu->dummy_cw;
+    s->mxcsr = emu->mxcsr;
+    memcpy(s->fpu_ld, emu->fpu_ld, sizeof(s->fpu_ld));
+    memcpy(s->fpu_ll, emu->fpu_ll, sizeof(s->fpu_ll));
+    s->fpu_tags = emu->fpu_tags;
+    s->old_ip = emu->old_ip;
+    s->dummy1 = emu->dummy1;
+    memcpy(s->scratch, emu->scratch, sizeof(s->scratch));
+    memcpy(s->segs, emu->segs, sizeof(s->segs));
+    s->dummy_seg6 = emu->dummy_seg6;
+    s->dummy_seg7 = emu->dummy_seg7;
+    memcpy(s->segs_offs, emu->segs_offs, sizeof(s->segs_offs));
+    memcpy(s->segldt, emu->segldt, sizeof(s->segldt));
+    memcpy(s->seggdt, emu->seggdt, sizeof(s->seggdt));
+    s->tlsdata = emu->tlsdata;
+    s->tls_data_base = emu->tlsdata ? (uintptr_t)emu->tlsdata->data : 0;
+#if defined(RV64) || defined(PPC64LE)
+    s->xSPSave = emu->xSPSave;
+    s->old_savedsp = emu->old_savedsp;
+#endif
+#ifdef HAVE_TRACE
+    memcpy(s->old_xmm, emu->old_xmm, sizeof(s->old_xmm));
+    memcpy(s->old_ymm, emu->old_ymm, sizeof(s->old_ymm));
+    memcpy(s->oldregs, emu->oldregs, sizeof(s->oldregs));
+    s->prev2_ip = emu->prev2_ip;
+#endif
+#ifdef _WIN32
+    s->win64_teb = emu->win64_teb;
+#endif
+#ifdef BOX64EC
+    /* suspend_doorbell is an external Wine->thread request, not CPU state;
+     * leave it untouched so a nested call cannot lose a suspend request. */
+    s->callret_stack = emu->callret_stack;
+    s->callret_sp = emu->callret_sp;
+    s->callret_sp_top = emu->callret_sp_top;
+    s->callret_size = emu->callret_size;
+    s->jit_frame = emu->jit_frame;
+    s->live_mxcsr = emu->live_mxcsr;
+    s->live_fpcr = emu->live_fpcr;
+    s->live_fpsr = emu->live_fpsr;
+#endif
+#ifndef _WIN32
+    s->critical_section = emu->critical_section;
+    s->deferred_signal_processing = emu->deferred_signal_processing;
+    s->deferred_signal_count = emu->deferred_signal_count;
+    for (int i = 0; i <= MAX_SIGNAL; ++i)
+        s->deferred_signal_pending[i] = emu->deferred_signal_pending[i];
+    memcpy(s->deferred_siginfo, emu->deferred_siginfo,
+           sizeof(s->deferred_siginfo));
+#endif
+}
+
+/* Prepare the inner call's signal-deferral working set.
+ *
+ * Policy: outer critical_section depth is kept so the outer critical-region
+ * invariant is not weakened by re-entry; processing=0 avoids stale
+ * "currently dispatching" state in the inner call.  The inner deferred queue
+ * starts empty so it can never overwrite outer pending bits/siginfo.  Any
+ * signals deferred into the inner queue are discarded with a diagnostic when
+ * the nested call returns (they cannot safely outlive the unwound inner
+ * call); the outer snapshot is then restored verbatim.
+ */
+static void weft_emu_state_begin_nested(x64emu_t* emu)
+{
+#ifndef _WIN32
+    emu->deferred_signal_processing = 0;
+    emu->deferred_signal_count = 0;
+    for (int i = 0; i <= MAX_SIGNAL; ++i)
+        emu->deferred_signal_pending[i] = 0;
+#else
+    (void)emu;
+#endif
+}
+
+static void weft_emu_state_restore(x64emu_t* emu, const weft_saved_emu_t* s,
+                                   int nested)
+{
+    memcpy(emu->regs, s->regs, sizeof(s->regs));
+    emu->ip = s->ip;
+    emu->eflags = s->eflags;
+    emu->df = s->df;
+    emu->op1 = s->op1;
+    emu->op2 = s->op2;
+    emu->res = s->res;
+    memcpy(emu->ymm256, s->ymm256, sizeof(s->ymm256));
+    emu->flags = s->flags;
+    emu->quit = s->quit;
+    emu->error = s->error;
+    memcpy(emu->x87, s->x87, sizeof(s->x87));
+    memcpy(emu->mmx, s->mmx, sizeof(s->mmx));
+    emu->sw = s->sw;
+    emu->top = s->top;
+    emu->fpu_stack = s->fpu_stack;
+    emu->cw = s->cw;
+    emu->dummy_cw = s->dummy_cw;
+    emu->mxcsr = s->mxcsr;
+    memcpy(emu->fpu_ld, s->fpu_ld, sizeof(s->fpu_ld));
+    memcpy(emu->fpu_ll, s->fpu_ll, sizeof(s->fpu_ll));
+    emu->fpu_tags = s->fpu_tags;
+    emu->old_ip = s->old_ip;
+    if (nested) {
+        /* TLS policy: an inner dlopen/ELF load can resize TLS, replacing and
+         * freeing the saved tlsdata block.  Never restore a stale freed
+         * pointer: retain the current block and migrate outer segment bases
+         * that referred to the old TLS data area onto the new one. */
+        tlsdatasize_t* cur_tls = emu->tlsdata;
+        uintptr_t new_tls_base = cur_tls ? (uintptr_t)cur_tls->data : 0;
+        int tls_replaced = (cur_tls != s->tlsdata);
+#ifndef _WIN32
+        if (emu->deferred_signal_count != 0 ||
+            emu->deferred_signal_processing != 0) {
+            printf_log(LOG_INFO,
+                       "weft-engine: nested call discarded %d deferred "
+                       "signal(s) (processing=%d); restoring outer deferred "
+                       "state\n",
+                       (int)emu->deferred_signal_count,
+                       (int)emu->deferred_signal_processing);
+        }
+#endif
+        emu->dummy1 = s->dummy1;
+        memcpy(emu->scratch, s->scratch, sizeof(s->scratch));
+        emu->fork = s->fork;
+        emu->exit = s->exit;
+        emu->forkpty_info = s->forkpty_info;
+        emu->type = s->type;
+        emu->sud_enabled = s->sud_enabled;
+        emu->sud_selector = s->sud_selector;
+        emu->sud_offset = s->sud_offset;
+        emu->sud_len = s->sud_len;
+        memcpy(emu->segs, s->segs, sizeof(s->segs));
+        emu->dummy_seg6 = s->dummy_seg6;
+        emu->dummy_seg7 = s->dummy_seg7;
+        for (int i = 0; i < 6; ++i) {
+            uintptr_t v = s->segs_offs[i];
+            if (tls_replaced && s->tls_data_base && v == s->tls_data_base)
+                v = new_tls_base;
+            emu->segs_offs[i] = v;
+        }
+        memcpy(emu->segldt, s->segldt, sizeof(s->segldt));
+        memcpy(emu->seggdt, s->seggdt, sizeof(s->seggdt));
+        /* If tlsdata was replaced, emu->tlsdata already points at the live
+         * new block; otherwise it is the same saved block.  Never restore a
+         * stale freed pointer. */
+        if (!tls_replaced)
+            emu->tlsdata = s->tlsdata;
+#if defined(RV64) || defined(PPC64LE)
+        emu->xSPSave = s->xSPSave;
+        emu->old_savedsp = s->old_savedsp;
+#endif
+#ifdef HAVE_TRACE
+        memcpy(emu->old_xmm, s->old_xmm, sizeof(s->old_xmm));
+        memcpy(emu->old_ymm, s->old_ymm, sizeof(s->old_ymm));
+        memcpy(emu->oldregs, s->oldregs, sizeof(s->oldregs));
+        emu->prev2_ip = s->prev2_ip;
+#endif
+#ifdef _WIN32
+        emu->win64_teb = s->win64_teb;
+#endif
+#ifdef BOX64EC
+        emu->callret_stack = s->callret_stack;
+        emu->callret_sp = s->callret_sp;
+        emu->callret_sp_top = s->callret_sp_top;
+        emu->callret_size = s->callret_size;
+        emu->jit_frame = s->jit_frame;
+        emu->live_mxcsr = s->live_mxcsr;
+        emu->live_fpcr = s->live_fpcr;
+        emu->live_fpsr = s->live_fpsr;
+#endif
+#ifndef _WIN32
+        emu->critical_section = s->critical_section;
+        emu->deferred_signal_processing = s->deferred_signal_processing;
+        emu->deferred_signal_count = s->deferred_signal_count;
+        for (int i = 0; i <= MAX_SIGNAL; ++i)
+            emu->deferred_signal_pending[i] = s->deferred_signal_pending[i];
+        memcpy(emu->deferred_siginfo, s->deferred_siginfo,
+               sizeof(s->deferred_siginfo));
+#endif
+    }
+    /* Not saved/restored by design:
+     *  - context: validated, never overwritten by nested state;
+     *  - stack2free/init_stack/size_stack: stable emu-owned guest stack;
+     *  - jmpbuf: managed by EmuRun around each run/setjmp;
+     *  - cleanups/clean_sz/clean_cap: thread-local destructor registrations
+     *    are thread-lifetime side effects and may be reallocated by inner code,
+     *    so restoring an old pointer/size would drop or dangle entries;
+     *  - BOX64EC suspend_doorbell: external request that must not be lost.
+     */
+}
+
+/* Test-only diagnostic hook used by tests/stress/abi/stress_engine_reentrant.c
+ * to observe/inject reentrant state policy without depending on host signal
+ * timing.  It is intentionally hidden and uses a non-public prefix so it is
+ * never exported from libweft-engine.so (the engine ABI is fixed at 13
+ * weft_engine_* symbols); the stress test resolves it from the engine ELF
+ * symbol table for its own process only.
+ *
+ * op=0 query field a (index b)
+ * op=1 set critical_section=a
+ * op=2 defer signal a with si_code=b (requires critical_section>0)
+ * op=3 clear critical/processing/count/pending/siginfo
+ * op=4 set deferred_signal_processing=a
+ */
+__attribute__((visibility("hidden"), used, noinline))
+long long libweft_internal_test_state(weft_engine* e, int op, int a, int b)
+{
+    x64emu_t* emu = e ? thread_get_emu_no_create() : NULL;
+    if (!emu || !weft_engine_emu_context_valid(e, emu))
+        return -1;
+    if (op == 0) {
+        switch (a) {
+        case 1:
+#ifndef _WIN32
+            return (long long)emu->critical_section;
+#else
+            return -1;
+#endif
+        case 2:
+#ifndef _WIN32
+            return (long long)emu->deferred_signal_processing;
+#else
+            return -1;
+#endif
+        case 3:
+#ifndef _WIN32
+            return (long long)emu->deferred_signal_count;
+#else
+            return -1;
+#endif
+        case 4:
+#ifndef _WIN32
+            if (b < 0 || b > MAX_SIGNAL)
+                return -1;
+            return (long long)emu->deferred_signal_pending[b];
+#else
+            return -1;
+#endif
+        case 5:
+#ifndef _WIN32
+            if (b < 0 || b > MAX_SIGNAL)
+                return -1;
+            return (long long)emu->deferred_siginfo[b].si_signo;
+#else
+            return -1;
+#endif
+        case 6:
+#ifndef _WIN32
+            if (b < 0 || b > MAX_SIGNAL)
+                return -1;
+            return (long long)emu->deferred_siginfo[b].si_code;
+#else
+            return -1;
+#endif
+        case 7:
+#ifndef _WIN32
+            if (b < 0 || b > MAX_SIGNAL)
+                return -1;
+            return (long long)emu->deferred_siginfo[b].si_pid;
+#else
+            return -1;
+#endif
+        case 8:
+            return (long long)emu->segs_offs[_FS];
+        case 9:
+            return (long long)emu->segs_offs[_GS];
+        case 10:
+            return (long long)(uintptr_t)emu->tlsdata;
+        case 11:
+            return emu->tlsdata ? (long long)(uintptr_t)emu->tlsdata->data : 0;
+        case 12:
+            return emu->tlsdata ? (long long)emu->tlsdata->tlssize : 0;
+        default:
+            return -1;
+        }
+    }
+#ifndef _WIN32
+    if (op == 1) {
+        emu->critical_section = a;
+        return 0;
+    }
+    if (op == 2) {
+        siginfo_t info;
+        memset(&info, 0, sizeof(info));
+        info.si_signo = a;
+        info.si_code = b;
+        info.si_pid = 0x12340000 + a;
+        info.si_uid = 0x5678 + b;
+        return defer_signal(emu, a, &info);
+    }
+    if (op == 3) {
+        emu->critical_section = 0;
+        emu->deferred_signal_processing = 0;
+        emu->deferred_signal_count = 0;
+        for (int i = 0; i <= MAX_SIGNAL; ++i) {
+            emu->deferred_signal_pending[i] = 0;
+            memset(&emu->deferred_siginfo[i], 0,
+                   sizeof(emu->deferred_siginfo[i]));
+        }
+        return 0;
+    }
+    if (op == 4) {
+        emu->deferred_signal_processing = a;
+        return 0;
+    }
+#else
+    (void)a;
+    (void)b;
+#endif
+    return -1;
+}
 
 static void weft_emu_guest_stack_bounds(x64emu_t* emu, uintptr_t* lo,
                                             uintptr_t* hi)
@@ -832,109 +1281,197 @@ static void weft_emu_guest_stack_bounds(x64emu_t* emu, uintptr_t* lo,
     *hi = base + sz;
 }
 
-/* Public host-call stubs supply a temporary host-heap stack frame containing
- * the stack arguments. Redirect calls whose RSP is outside the configured
- * guest stack onto the guarded per-thread guest stack, copying the incoming
- * stack-argument window, so guest_stack_size applies to all call paths. */
-static int weft_relocate_external_stack(x64emu_t* emu, uint64_t orig_rsp,
-                                        uint64_t* out_rsp)
+/* Build an exact guest call frame on the guarded per-thread guest stack.
+ *
+ * New host stubs pass regs->stack_args/stack_args_len containing only the
+ * already-packed stack-argument payload. The engine places [args_start] at a
+ * 16-byte aligned address inside [lo,hi), leaves the return-address slot at
+ * args_start-8 for PushExit, and copies exactly stack_args_len bytes. Placement
+ * starts below the current guest RSP minus the 128-byte SysV red zone so
+ * re-entrant calls cannot overwrite an outer guest frame.
+ *
+ * Legacy direct callers with stack_args==NULL/len==0 keep regs->rsp semantics
+ * when it points inside the guest stack, or pick the historical fresh region
+ * below the current guest RSP when regs->rsp==0. An external/host rsp is
+ * rejected instead of executing on an unguarded host stack. */
+static int weft_prepare_guest_frame(x64emu_t* emu, const weft_guest_regs* regs,
+                                    uint64_t* out_pre_rsp,
+                                    uint64_t* out_original_rsp,
+                                    int* out_stack_args_placed)
 {
     uintptr_t lo = 0, hi = 0;
+    uint64_t original_rsp = regs->rsp;
+    int has_stack_args =
+        (regs->stack_args != NULL || regs->stack_args_len != 0);
+    uint64_t pre_rsp = 0;
+
+    *out_stack_args_placed = 0;
+    *out_original_rsp = original_rsp;
     weft_emu_guest_stack_bounds(emu, &lo, &hi);
-    if (!lo || hi <= lo)
-        return 0;
-    if (orig_rsp >= lo && orig_rsp < hi)
-        return 0;
-    uint64_t entry = orig_rsp;
-    if ((entry & 0xFULL) != 8)
-        entry = (entry & ~0xFULL) | 8ULL;
-    uintptr_t orig_pre = (uintptr_t)(entry + 8);
-    size_t usable = hi - lo;
-    size_t copy_len = 4096;
-    if (copy_len + 0x100 + 0x20 > usable) {
-        if (usable < 0x200)
-            return 0;
-        copy_len = usable - 0x200;
+    if (!lo || hi <= lo) {
+        weft_set_error("weft_engine_call: guest stack bounds unavailable");
+        return WEFT_ERR_INVALID;
     }
-    uintptr_t new_pre = (hi - copy_len - 0x100) & ~(uintptr_t)0xF;
-    if (new_pre < lo + 0x100)
-        return 0;
-    struct iovec local = { (void*)new_pre, copy_len };
-    struct iovec remote = { (void*)orig_pre, copy_len };
-    ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-    if (got < 0)
-        return 0;
-    if ((size_t)got < copy_len)
-        memset((void*)(new_pre + (size_t)got), 0, copy_len - (size_t)got);
-    *out_rsp = (uint64_t)(new_pre - 8);
-    return 1;
+
+    if (has_stack_args) {
+        size_t args_len = regs->stack_args_len;
+        uint64_t cur = emu->regs[_RSP].q[0];
+        uint64_t limit = (uint64_t)hi;
+        uint64_t max_start;
+        uint64_t args_start;
+
+        if (args_len != 0 && regs->stack_args == NULL) {
+            weft_set_error("weft_engine_call: NULL stack arguments buffer "
+                           "with non-zero length %zu", args_len);
+            return WEFT_ERR_INVALID;
+        }
+        if (hi - lo < 16u || args_len > (size_t)(hi - lo) - 8u) {
+            weft_set_error("weft_engine_call: stack arguments (%zu bytes) "
+                           "exceed guest stack bounds", args_len);
+            return WEFT_ERR_INVALID;
+        }
+        if (cur >= (uint64_t)lo && cur <= (uint64_t)hi) {
+            if (cur < (uint64_t)lo + 128u)
+                limit = (uint64_t)lo;
+            else
+                limit = cur - 128u;
+        }
+        if (limit > (uint64_t)hi)
+            limit = (uint64_t)hi;
+        if (limit < (uint64_t)lo + 16u || limit < args_len) {
+            weft_set_error("weft_engine_call: insufficient guest stack for "
+                           "%zu stack-argument bytes (bounds 0x%llx..0x%llx, "
+                           "rsp=0x%llx)",
+                           args_len, (unsigned long long)lo,
+                           (unsigned long long)hi,
+                           (unsigned long long)cur);
+            return WEFT_ERR_INVALID;
+        }
+        max_start = limit - args_len;
+        args_start = max_start & ~(uint64_t)15u;
+        if (args_start < (uint64_t)lo + 16u ||
+            args_start > (uint64_t)hi ||
+            args_start < 8u) {
+            weft_set_error("weft_engine_call: insufficient guest stack below "
+                           "rsp for %zu stack-argument bytes (bounds "
+                           "0x%llx..0x%llx, rsp=0x%llx)",
+                           args_len, (unsigned long long)lo,
+                           (unsigned long long)hi,
+                           (unsigned long long)cur);
+            return WEFT_ERR_INVALID;
+        }
+        if (args_len != 0)
+            memcpy((void*)(uintptr_t)args_start, regs->stack_args, args_len);
+        /* PushExit subtracts 8 and stores the exit bridge, so the guest sees
+         * RSP = args_start - 8 and stack arguments at [RSP+8] = args_start. */
+        pre_rsp = args_start;
+        *out_stack_args_placed = 1;
+    } else if (original_rsp != 0) {
+        uint64_t entry_rsp = original_rsp;
+        if ((entry_rsp & 0xFULL) != 8ULL)
+            entry_rsp = (entry_rsp & ~0xFULL) | 8ULL;
+        if (entry_rsp < (uint64_t)lo ||
+            entry_rsp > (uint64_t)hi - 8u) {
+            weft_set_error("weft_engine_call: legacy rsp 0x%llx is outside "
+                           "the guest stack 0x%llx..0x%llx",
+                           (unsigned long long)original_rsp,
+                           (unsigned long long)lo,
+                           (unsigned long long)hi);
+            return WEFT_ERR_INVALID;
+        }
+        pre_rsp = entry_rsp + 8u;
+    } else {
+        uint64_t cur = emu->regs[_RSP].q[0];
+        uint64_t base = (cur >= (uint64_t)lo && cur <= (uint64_t)hi)
+                            ? cur
+                            : (uint64_t)hi;
+        uint64_t candidate;
+        if (base < (uint64_t)lo + 0x110u) {
+            weft_set_error("weft_engine_call: guest stack too small "
+                           "(bounds 0x%llx..0x%llx, rsp=0x%llx)",
+                           (unsigned long long)lo,
+                           (unsigned long long)hi,
+                           (unsigned long long)cur);
+            return WEFT_ERR_INVALID;
+        }
+        candidate = (base - 0x100ULL) & ~(uint64_t)0xFULL;
+        if (candidate < (uint64_t)lo + 8u || candidate > (uint64_t)hi) {
+            weft_set_error("weft_engine_call: cannot place guest frame "
+                           "(bounds 0x%llx..0x%llx, candidate=0x%llx)",
+                           (unsigned long long)lo,
+                           (unsigned long long)hi,
+                           (unsigned long long)candidate);
+            return WEFT_ERR_INVALID;
+        }
+        pre_rsp = candidate;
+    }
+
+    *out_pre_rsp = pre_rsp;
+    return WEFT_OK;
+}
+
+static void weft_engine_call_leave(weft_engine* e)
+{
+    pthread_mutex_lock(&e->lifecycle_lock);
+    if (e->active_calls > 0)
+        e->active_calls--;
+    pthread_cond_broadcast(&e->lifecycle_cond);
+    pthread_mutex_unlock(&e->lifecycle_lock);
 }
 
 int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
 {
-    if (!e || !e->initialized) {
+    if (!e) {
         weft_set_error("weft engine is not initialized");
         return WEFT_ERR_NOT_INIT;
-    }
-    if (!entry) {
-        weft_set_error("NULL guest entry address");
-        return WEFT_ERR_INVALID;
     }
     if (!regs) {
         weft_set_error("NULL guest register context");
         return WEFT_ERR_INVALID;
     }
+    if (regs->x87_ret != NULL)
+        memset(regs->x87_ret, 0, 16);
+    if (!entry) {
+        weft_set_error("NULL guest entry address");
+        return WEFT_ERR_INVALID;
+    }
+    pthread_mutex_lock(&e->lifecycle_lock);
+    if (!e->initialized || e->callback_shutting_down) {
+        pthread_mutex_unlock(&e->lifecycle_lock);
+        weft_set_error("weft engine is not initialized");
+        return WEFT_ERR_NOT_INIT;
+    }
+    e->active_calls++;
+    pthread_mutex_unlock(&e->lifecycle_lock);
     x64emu_t* emu = ensure_emu(e);
     if (!emu) {
         weft_set_error("no emulator context for current thread");
+        weft_engine_call_leave(e);
+        return WEFT_ERR_NOT_INIT;
+    }
+    if (!weft_engine_emu_context_valid(e, emu)) {
+        weft_set_error("weft_engine_call: emulator context/generation "
+                       "mismatch at entry");
+        weft_engine_call_leave(e);
         return WEFT_ERR_NOT_INIT;
     }
 
+    int nested = (weft_call_depth > 0);
+    weft_call_depth++;
     weft_saved_emu_t saved;
-    memcpy(saved.regs, emu->regs, sizeof(saved.regs));
-    saved.ip = emu->ip;
-    saved.eflags = emu->eflags;
-    saved.df = emu->df;
-    saved.op1 = emu->op1;
-    saved.op2 = emu->op2;
-    saved.res = emu->res;
-    memcpy(saved.ymm256, emu->ymm256, sizeof(saved.ymm256));
-    saved.flags = emu->flags;
-    saved.quit = emu->quit;
-    saved.error = emu->error;
-    memcpy(saved.x87, emu->x87, sizeof(saved.x87));
-    memcpy(saved.mmx, emu->mmx, sizeof(saved.mmx));
-    saved.sw = emu->sw;
-    saved.top = emu->top;
-    saved.fpu_stack = emu->fpu_stack;
-    saved.cw = emu->cw;
-    saved.dummy_cw = emu->dummy_cw;
-    saved.mxcsr = emu->mxcsr;
-    memcpy(saved.fpu_ld, emu->fpu_ld, sizeof(saved.fpu_ld));
-    memcpy(saved.fpu_ll, emu->fpu_ll, sizeof(saved.fpu_ll));
-    saved.fpu_tags = emu->fpu_tags;
-    saved.old_ip = emu->old_ip;
+    weft_emu_state_save(emu, &saved);
 
-    // Build the guest call frame. regs->rsp is treated as the desired entry
-    // RSP (SysV entry alignment: RSP%16 == 8, with [RSP] = return address).
-    // When zero, pick a fresh area below the current guest stack pointer.
-    uint64_t original_rsp = regs->rsp;
-    int redirected_stack = 0;
-    uint64_t call_rsp = original_rsp;
-    uint64_t pre_rsp;
-    if (original_rsp) {
-        uint64_t relocated = 0;
-        if (weft_relocate_external_stack(emu, original_rsp, &relocated)) {
-            call_rsp = relocated;
-            redirected_stack = 1;
-        }
-        uint64_t entry_rsp = call_rsp;
-        if ((entry_rsp & 0xFULL) != 8)
-            entry_rsp = (entry_rsp & ~0xFULL) | 8ULL;
-        pre_rsp = entry_rsp + 8;
-    } else {
-        uint64_t cur = emu->regs[_RSP].q[0];
-        pre_rsp = (cur - 0x100ULL) & ~0xFULL;
+    // Build the guest call frame on the guarded per-thread guest stack.
+    uint64_t original_rsp = 0;
+    uint64_t pre_rsp = 0;
+    int stack_args_placed = 0;
+    int prep_rc = weft_prepare_guest_frame(emu, regs, &pre_rsp, &original_rsp,
+                                           &stack_args_placed);
+    if (prep_rc != WEFT_OK) {
+        weft_emu_state_restore(emu, &saved, nested);
+        weft_call_depth--;
+        weft_engine_call_leave(e);
+        return prep_rc;
     }
 
     emu->regs[_RAX].q[0] = regs->rax;
@@ -965,9 +1502,58 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     emu->quit = 0;
     emu->error = 0;
     emu->flags.quitonlongjmp = 0;
+    if (!weft_engine_emu_context_valid(e, emu)) {
+        weft_emu_state_restore(emu, &saved, nested);
+        weft_call_depth--;
+        weft_set_error("weft_engine_call: emulator context/generation "
+                       "mismatch before guest entry");
+        weft_engine_call_leave(e);
+        return WEFT_ERR_NOT_INIT;
+    }
     weft_clear_error();
+    /* Only an actual lazy PLT resolver abort should fail the engine call;
+     * guest dlsym/dlopen failures are recoverable and may leave dl error state
+     * pending while guest execution continues normally. */
+    weft_plt_unresolved_abort = 0;
+    if (nested)
+        weft_emu_state_begin_nested(emu);
 
     DynaCall(emu, (uintptr_t)entry, 0);
+
+    int call_error = emu->error;
+    int call_plt_unresolved = weft_plt_unresolved_abort;
+    weft_plt_unresolved_abort = 0;
+    int context_valid_after = weft_engine_emu_context_valid(e, emu);
+    char call_dl_error[512];
+    call_dl_error[0] = '\0';
+    if (call_plt_unresolved && context_valid_after && e->context) {
+        char* dlerr = my_dlerror(emu);
+        if (dlerr && dlerr[0])
+            snprintf(call_dl_error, sizeof(call_dl_error), "%s", dlerr);
+    }
+    /* Export an x87 return value directly from emu x87 state before restoring
+     * the outer context. SysV returns long double/x87-class values in ST(0);
+     * an empty stack or failed/aborted execution yields zero bytes. */
+    if (regs->x87_ret != NULL) {
+        memset(regs->x87_ret, 0, 16);
+        if (context_valid_after && !call_plt_unresolved && call_error == 0 &&
+            emu->fpu_stack > 0 && (emu->fpu_tags & 0x3u) == 0) {
+            longdouble_t raw;
+            uint64_t lo;
+            uint16_t hi;
+            memset(&raw, 0, sizeof(raw));
+            fpu_st_get_raw(emu, 0, &raw);
+            lo = raw.l.lower;
+            hi = raw.l.upper;
+            for (int bi = 0; bi < 8; ++bi) {
+                regs->x87_ret[bi] = (unsigned char)(lo & 0xFFu);
+                lo >>= 8;
+            }
+            regs->x87_ret[8] = (unsigned char)(hi & 0xFFu);
+            regs->x87_ret[9] = (unsigned char)(hi >> 8);
+            memset(regs->x87_ret + 10, 0, 6);
+        }
+    }
 
     // Capture returned register state before restoring the outer context.
     regs->rax = emu->regs[_RAX].q[0];
@@ -977,7 +1563,7 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     regs->rsi = emu->regs[_RSI].q[0];
     regs->rdi = emu->regs[_RDI].q[0];
     regs->rbp = emu->regs[_RBP].q[0];
-    regs->rsp = redirected_stack ? original_rsp : (pre_rsp - 8);
+    regs->rsp = stack_args_placed ? original_rsp : (pre_rsp - 8);
     regs->r8 = emu->regs[_R8].q[0];
     regs->r9 = emu->regs[_R9].q[0];
     regs->r10 = emu->regs[_R10].q[0];
@@ -995,37 +1581,45 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     }
 
     // Restore the outer emulator context for re-entrant calls.
-    memcpy(emu->regs, saved.regs, sizeof(saved.regs));
-    emu->ip = saved.ip;
-    emu->eflags = saved.eflags;
-    emu->df = saved.df;
-    emu->op1 = saved.op1;
-    emu->op2 = saved.op2;
-    emu->res = saved.res;
-    memcpy(emu->ymm256, saved.ymm256, sizeof(saved.ymm256));
-    emu->flags = saved.flags;
-    emu->quit = saved.quit;
-    emu->error = saved.error;
-    memcpy(emu->x87, saved.x87, sizeof(saved.x87));
-    memcpy(emu->mmx, saved.mmx, sizeof(saved.mmx));
-    emu->sw = saved.sw;
-    emu->top = saved.top;
-    emu->fpu_stack = saved.fpu_stack;
-    emu->cw = saved.cw;
-    emu->dummy_cw = saved.dummy_cw;
-    emu->mxcsr = saved.mxcsr;
-    memcpy(emu->fpu_ld, saved.fpu_ld, sizeof(saved.fpu_ld));
-    memcpy(emu->fpu_ll, saved.fpu_ll, sizeof(saved.fpu_ll));
-    emu->fpu_tags = saved.fpu_tags;
-    emu->old_ip = saved.old_ip;
-    /* Keep a diagnostic set by a callback wrapper during guest execution;
-     * validation errors were cleared just before DynaCall above. */
-    return WEFT_OK;
+    weft_emu_state_restore(emu, &saved, nested);
+    weft_call_depth--;
+    /* Keep a diagnostic set by a callback wrapper or suppressed guest exit
+     * (WEFT_EXIT_RETURN_ERROR) during normal execution. DynaCall resets
+     * emu->quit after EmuRun, so post-call quit is not an abort signal; guest
+     * exit/fork/PARK semantics are handled inside box64 and must not be
+     * reclassified here. Only a lazy PLT resolver abort, a context/generation
+     * invalidation, or a surviving interpreter error flag turns the call into
+     * a non-OK result. */
+    int call_rc = WEFT_OK;
+    if (!context_valid_after) {
+        weft_set_error("weft_engine_call(entry=%p): emulator context/"
+                       "generation invalidated during guest execution",
+                       entry);
+        call_rc = WEFT_ERR_NOT_INIT;
+    } else if (call_plt_unresolved) {
+        weft_set_error("weft_engine_call(entry=%p): unresolved lazy PLT "
+                       "symbol: %s", entry,
+                       call_dl_error[0] ? call_dl_error
+                                        : "symbol resolution aborted");
+        call_rc = WEFT_ERR_NOT_FOUND;
+    } else if (call_error != 0) {
+        weft_set_error("weft_engine_call(entry=%p): guest execution error "
+                       "flags=0x%x", entry, call_error);
+        call_rc = (call_error & (ERR_UNIMPL | ERR_ILLEGAL))
+                      ? WEFT_ERR_UNSUPPORTED
+                      : WEFT_ERR_INVALID;
+    }
+    weft_engine_call_leave(e);
+    return call_rc;
 }
 
 static void weft_callback_fill_regs(x64emu_t* emu, weft_guest_regs* r)
 {
+    uintptr_t lo = 0, hi = 0;
     memset(r, 0, sizeof(*r));
+    weft_emu_guest_stack_bounds(emu, &lo, &hi);
+    r->guest_stack_lo = (uint64_t)lo;
+    r->guest_stack_hi = (uint64_t)hi;
     r->rax = emu->regs[_RAX].q[0];
     r->rbx = emu->regs[_RBX].q[0];
     r->rcx = emu->regs[_RCX].q[0];
@@ -1051,7 +1645,114 @@ static void weft_callback_fill_regs(x64emu_t* emu, weft_guest_regs* r)
     }
 }
 
-static void weft_callback_zero_return(x64emu_t* emu)
+/* Explicit safety whitelist for simple scalar callbacks when no generic
+ * dispatcher is installed. This is intentionally tiny and calls the native
+ * host function directly with the matching C signature; it NEVER looks up the
+ * NBL signature as a box64 primitive wrapper name (iFS/iFb/iFI etc. must not
+ * reach io_convert/XCB-style wrappers). */
+static int weft_callback_signature_whitelisted(const char* signature)
+{
+    return signature != NULL &&
+           (strcmp(signature, "iFi") == 0 ||
+            strcmp(signature, "iFii") == 0 ||
+            strcmp(signature, "dFd") == 0 ||
+            strcmp(signature, "dFdd") == 0);
+}
+
+static void weft_callback_call_whitelisted(x64emu_t* emu,
+                                           const void* host_entry,
+                                           const char* signature)
+{
+    if (strcmp(signature, "iFi") == 0) {
+        int (*fn)(int) = (int (*)(int))(uintptr_t)host_entry;
+        int r = fn((int32_t)R_RDI);
+        R_RAX = (uint64_t)(int64_t)r;
+        return;
+    }
+    if (strcmp(signature, "iFii") == 0) {
+        int (*fn)(int, int) = (int (*)(int, int))(uintptr_t)host_entry;
+        int r = fn((int32_t)R_RDI, (int32_t)R_RSI);
+        R_RAX = (uint64_t)(int64_t)r;
+        return;
+    }
+    if (strcmp(signature, "dFd") == 0) {
+        double (*fn)(double) = (double (*)(double))(uintptr_t)host_entry;
+        sse_regs_t* x0 = getXMM(emu, 0);
+        double a, r;
+        memcpy(&a, &x0->q[0], sizeof(a));
+        r = fn(a);
+        memcpy(&x0->q[0], &r, sizeof(r));
+        return;
+    }
+    if (strcmp(signature, "dFdd") == 0) {
+        double (*fn)(double, double) =
+            (double (*)(double, double))(uintptr_t)host_entry;
+        sse_regs_t* x0 = getXMM(emu, 0);
+        sse_regs_t* x1 = getXMM(emu, 1);
+        double a, b, r;
+        memcpy(&a, &x0->q[0], sizeof(a));
+        memcpy(&b, &x1->q[0], sizeof(b));
+        r = fn(a, b);
+        memcpy(&x0->q[0], &r, sizeof(r));
+        return;
+    }
+}
+
+/* Match exactly one x87-class return value: 'D' or a struct/union whose sole
+ * member is recursively one x87-class value (e.g. H{D}, U{D}, H{H{D}}).
+ * Aggregates such as H{D i} (size>16, MEMORY/sret) or H{DD} are not x87
+ * returns and must not push ST(0). */
+static int weft_nbl_return_x87_one(const char** pp, const char* end)
+{
+    const char* p = *pp;
+    if (p >= end)
+        return 0;
+    if (*p == 'D') {
+        *pp = p + 1;
+        return 1;
+    }
+    if (*p == 'H' || *p == 'U') {
+        if (p + 1 >= end || p[1] != '{')
+            return 0;
+        p += 2;
+        if (!weft_nbl_return_x87_one(&p, end))
+            return 0;
+        if (p >= end || *p != '}')
+            return 0;
+        p++;
+        if (p < end && *p >= '0' && *p <= '9')
+            return 0; /* array of two or more / unsupported count suffix */
+        *pp = p;
+        return 1;
+    }
+    return 0;
+}
+
+/* Return the NBL return-type prefix (text before the 'F' separator). */
+static int weft_signature_returns_x87(const char* signature)
+{
+    const char* p;
+    const char* end;
+
+    if (!signature || !*signature)
+        return 0;
+    end = strchr(signature, 'F');
+    if (!end || end == signature)
+        return 0;
+    p = signature;
+    if (!weft_nbl_return_x87_one(&p, end))
+        return 0;
+    return p == end;
+}
+
+static void weft_callback_write_x87_return(
+    x64emu_t* emu, const unsigned char x87_ret[16])
+{
+    fpu_do_push(emu);
+    fpu_st_set_raw(emu, 0, x87_ret);
+}
+
+static void weft_callback_zero_return(x64emu_t* emu, const char* signature)
 {
     R_RAX = 0;
     R_RDX = 0;
@@ -1059,6 +1760,14 @@ static void weft_callback_zero_return(x64emu_t* emu)
         sse_regs_t* x = getXMM(emu, i);
         x->q[0] = 0;
         x->q[1] = 0;
+    }
+    /* Failure/tombstone path for an x87 ('D' or x87-class aggregate) return
+     * must still supply a zero ST(0) value and maintain the x87 return stack
+     * slot, otherwise the guest observes its pre-call ST(0) residue. */
+    if (weft_signature_returns_x87(signature)) {
+        unsigned char zero[16];
+        memset(zero, 0, sizeof(zero));
+        weft_callback_write_x87_return(emu, zero);
     }
 }
 
@@ -1074,12 +1783,29 @@ static void weft_callback_write_return(x64emu_t* emu,
         x->q[0] = out->xmm[i][0];
         x->q[1] = out->xmm[i][1];
     }
-    if (flags & WEFT_ENGINE_CALLBACK_X87_RETURN) {
-        fpu_do_push(emu);
-        memcpy(&STld(0).ld, x87_ret, 10);
-        LD2D(&STld(0), &ST(0).d);
-        STld(0).uref = ST0.q;
+    if (flags & WEFT_ENGINE_CALLBACK_X87_RETURN)
+        weft_callback_write_x87_return(emu, x87_ret);
+}
+
+static int weft_callback_enter(weft_engine* e)
+{
+    int entered = 0;
+    pthread_mutex_lock(&e->lifecycle_lock);
+    if (!e->callback_shutting_down) {
+        e->active_callbacks++;
+        entered = 1;
     }
+    pthread_mutex_unlock(&e->lifecycle_lock);
+    return entered;
+}
+
+static void weft_callback_leave(weft_engine* e)
+{
+    pthread_mutex_lock(&e->lifecycle_lock);
+    if (e->active_callbacks > 0)
+        e->active_callbacks--;
+    pthread_cond_broadcast(&e->lifecycle_cond);
+    pthread_mutex_unlock(&e->lifecycle_lock);
 }
 
 static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc);
@@ -1103,9 +1829,17 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
     weft_callback_entry_t* rec = (weft_callback_entry_t*)fnc;
     if (!emu || !rec || !rec->engine)
         return;
+    weft_engine* e = rec->engine;
+    if (!weft_callback_enter(e)) {
+        weft_callback_zero_return(emu, rec->signature);
+        weft_set_error("weft_engine_callback_bridge: engine is shutting down "
+                       "(host entry %p, signature \"%s\")",
+                       rec->host_entry, rec->signature);
+        return;
+    }
     uint32_t token = __atomic_load_n(&rec->token, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&rec->valid, __ATOMIC_ACQUIRE)) {
-        weft_callback_zero_return(emu);
+        weft_callback_zero_return(emu, rec->signature);
         weft_set_error("weft_engine_callback_bridge: host entry %p (\"%s\", "
                        "token %u) is tombstoned/unregistered",
                        rec->host_entry, rec->signature, (unsigned)token);
@@ -1113,9 +1847,8 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
                    "weft-engine: callback bridge for %p (\"%s\", token %u) is "
                    "tombstoned/unregistered\n",
                    rec->host_entry, rec->signature, (unsigned)token);
-        return;
+        goto out;
     }
-    weft_engine* e = rec->engine;
     weft_engine_callback_dispatch_fn dispatch =
         __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE);
     if (dispatch) {
@@ -1134,9 +1867,9 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
                           sizeof(errbuf));
         if (rc == WEFT_OK) {
             weft_callback_write_return(emu, &out_regs, x87_ret, flags);
-            return;
+            goto out;
         }
-        weft_callback_zero_return(emu);
+        weft_callback_zero_return(emu, rec->signature);
         weft_set_error("weft_engine_callback_bridge: dispatch failed for host "
                        "entry %p (\"%s\", token %u) rc=%d: %s",
                        rec->host_entry, rec->signature, (unsigned)token, rc,
@@ -1146,20 +1879,22 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
                    "(\"%s\", token %u): %s (rc=%d)\n",
                    rec->host_entry, rec->signature, (unsigned)token,
                    errbuf[0] ? errbuf : "unknown error", rc);
-        return;
+        goto out;
     }
-    if (__atomic_load_n(&rec->valid, __ATOMIC_ACQUIRE) && rec->fallback) {
-        rec->fallback(emu, (uintptr_t)rec->host_entry);
-        return;
+    if (weft_callback_signature_whitelisted(rec->signature)) {
+        weft_callback_call_whitelisted(emu, rec->host_entry, rec->signature);
+        goto out;
     }
-    weft_callback_zero_return(emu);
-    weft_set_error("weft_engine_callback_bridge: no dispatcher and no scalar "
-                   "fallback wrapper for signature \"%s\" (host entry %p)",
+    weft_callback_zero_return(emu, rec->signature);
+    weft_set_error("weft_engine_callback_bridge: no callback dispatcher "
+                   "installed for signature \"%s\" (host entry %p)",
                    rec->signature, rec->host_entry);
     printf_log(LOG_NONE,
-               "weft-engine: callback bridge has no dispatcher/fallback for "
-               "signature \"%s\" (host entry %p)\n",
+               "weft-engine: callback bridge has no dispatcher for signature "
+               "\"%s\" (host entry %p)\n",
                rec->signature, rec->host_entry);
+out:
+    weft_callback_leave(e);
 }
 
 void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
@@ -1181,9 +1916,17 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
         weft_set_error("weft_engine_make_callback_bridge: engine context is unavailable");
         return NULL;
     }
-    wrapper_t fallback = weft_engine_lookup_wrapper(signature);
 
+    int safe_whitelist = weft_callback_signature_whitelisted(signature);
     pthread_mutex_lock(&e->op_lock);
+    if (__atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE) == NULL &&
+        !safe_whitelist) {
+        pthread_mutex_unlock(&e->op_lock);
+        weft_set_error("weft_engine_make_callback_bridge: unsupported callback "
+                       "signature \"%s\" without a generic dispatcher",
+                       signature);
+        return NULL;
+    }
     for (weft_callback_entry_t* it = e->callbacks; it; it = it->next) {
         if (it->host_entry == host_entry) {
             if (strcmp(it->signature, signature) != 0) {
@@ -1197,6 +1940,21 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
                 return NULL;
             }
             if (__atomic_load_n(&it->valid, __ATOMIC_ACQUIRE)) {
+                /* Alias registration / alias unregister retarget: keep the
+                 * same engine bridge brick but let its dispatch token point
+                 * at the currently active registry alias entry. */
+                if (token != 0 &&
+                    token != __atomic_load_n(&it->token, __ATOMIC_ACQUIRE)) {
+                    if (weft_callback_token_in_use_locked(e, token, it)) {
+                        pthread_mutex_unlock(&e->op_lock);
+                        weft_set_error(
+                            "weft_engine_make_callback_bridge: token %u is "
+                            "already used by another callback bridge",
+                            (unsigned)token);
+                        return NULL;
+                    }
+                    __atomic_store_n(&it->token, token, __ATOMIC_RELEASE);
+                }
                 void* existing = (void*)it->bridge;
                 pthread_mutex_unlock(&e->op_lock);
                 weft_clear_error();
@@ -1205,15 +1963,6 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
             /* Tombstoned record: reactivate the same bridge brick with the
              * new token; the alternate mapping cannot be replaced, so only
              * the same host entry + signature can be reused. */
-            int have_dispatch =
-                __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE) != NULL;
-            if (!have_dispatch && !it->fallback) {
-                pthread_mutex_unlock(&e->op_lock);
-                weft_set_error(
-                    "weft_engine_make_callback_bridge: unsupported signature "
-                    "\"%s\" without a callback dispatcher", signature);
-                return NULL;
-            }
             if (weft_callback_token_in_use_locked(e, token, it)) {
                 pthread_mutex_unlock(&e->op_lock);
                 weft_set_error("weft_engine_make_callback_bridge: token %u is "
@@ -1230,14 +1979,6 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
         }
     }
 
-    int have_dispatch =
-        __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE) != NULL;
-    if (!have_dispatch && !fallback) {
-        pthread_mutex_unlock(&e->op_lock);
-        weft_set_error("weft_engine_make_callback_bridge: unsupported signature \"%s\"",
-                       signature);
-        return NULL;
-    }
     if (weft_callback_token_in_use_locked(e, token, NULL)) {
         pthread_mutex_unlock(&e->op_lock);
         weft_set_error("weft_engine_make_callback_bridge: token %u is already "
@@ -1263,7 +2004,6 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
     ne->host_entry = (void*)host_entry;
     ne->token = token;
     ne->valid = 1;
-    ne->fallback = fallback;
     uintptr_t br = AddBridge(my_context->system,
                              weft_engine_callback_bridge_wrapper, ne, 0,
                              ne->signature);
