@@ -500,13 +500,16 @@ void FreeBox64Context(box64context_t** context)
 
     box_free(ctx->quick_cleanups);
 
-    for(int i=0; i<MAX_SIGNAL; ++i)
-        if(ctx->signals[i]!=0 && ctx->signals[i]!=1) {
-            if (weft_signal_helper_is_embedded() &&
-                (i == SIGSEGV || i == SIGBUS || i == SIGILL || i == SIGABRT))
-                continue;   // embedded signal helper restores saved host handlers
-            signal(i, SIG_DFL);
-        }
+    if (!weft_signal_helper_is_embedded()) {
+#ifdef NSIG
+        int max_sig = (MAX_SIGNAL < NSIG) ? MAX_SIGNAL : (NSIG - 1);
+#else
+        int max_sig = MAX_SIGNAL;
+#endif
+        for(int i=1; i<=max_sig; ++i)
+            if(ctx->signals[i]!=0 && ctx->signals[i]!=1)
+                signal(i, SIG_DFL);
+    }
 
     #ifdef DYNAREC
     FlushZombieDynablocks();  // free all deferred-free dynablocks before my_context goes away

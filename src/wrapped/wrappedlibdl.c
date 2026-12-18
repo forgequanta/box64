@@ -428,7 +428,12 @@ static void* my_dlsym_internal_unlocked(x64emu_t* emu, void *handle, void *symbo
     CLEARERR;
     if(handle==NULL) {
         // special case, look globably
-        if(GetGlobalSymbolStartEnd(my_context->maplib, rsymbol, &start, &end, NULL, version, vername, 0, NULL)) {
+        int lk = GetGlobalSymbolStartEnd(my_context->maplib, rsymbol, &start, &end, NULL, version, vername, 0, NULL);
+        if(lk<0) {
+            pthread_mutex_unlock(&mutex);
+            return NULL;
+        }
+        if(lk) {
             printf_dlsym_prefix(0, LOG_NEVER, "%p\n", (void*)start);
             pthread_mutex_unlock(&mutex);
             return (void*)start;
@@ -496,8 +501,15 @@ static void* my_dlsym_internal_unlocked(x64emu_t* emu, void *handle, void *symbo
         int found = 0;
         if(ElfGetSymTabStartEnd(my_context->elfs[0], &start, &end, rsymbol))
             found = 1;
-        if(!found && GetGlobalSymbolStartEnd(my_context->maplib, rsymbol, &start, &end, NULL, -1, NULL, 0, NULL)) 
-            found = 1;
+        if(!found) {
+            int lk = GetGlobalSymbolStartEnd(my_context->maplib, rsymbol, &start, &end, NULL, -1, NULL, 0, NULL);
+            if(lk<0) {
+                pthread_mutex_unlock(&mutex);
+                return NULL;
+            }
+            if(lk)
+                found = 1;
+        }
         if(!found && GetSymTabStartEnd(my_context->maplib, rsymbol, &start, &end))
             found = 1;
         if(found) {

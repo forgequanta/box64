@@ -29,6 +29,7 @@
 #include "box64cpu_util.h"
 
 void my_sigactionhandler_oldcode(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db, uintptr_t x64pc);
+void weft_signal_fill_host_ucontext(ucontext_t* uc, x64emu_t* emu);
 extern int box64_in_fatal_handler;
 void EmitSignal(x64emu_t* emu, int sig, void* addr, int code)
 {
@@ -49,8 +50,12 @@ void EmitSignal(x64emu_t* emu, int sig, void* addr, int code)
     info.si_addr = addr;
     if (weft_signal_helper_is_embedded() &&
         (!my_context->signals[sig] || my_context->signals[sig] == 0)) {
+        ucontext_t host_uc;
+        weft_signal_fill_host_ucontext(&host_uc, emu);
+        int native_sig = signal_from_x64(sig);
         weft_signal_log_diag(sig, emu, &info, NULL, R_RIP, addr, NULL);
-        weft_signal_chain_host(signal_from_x64(sig), &info, NULL);
+        info.si_signo = native_sig;
+        weft_signal_chain_host(native_sig, &info, &host_uc);
         return;
     }
     const char* x64name = NULL;

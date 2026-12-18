@@ -119,7 +119,11 @@ static int weft_symbol_resolver_lookup(const char* name, elfheader_t* self,
                 &addr, &rend, &sz, errbuf, sizeof(errbuf));
     if(rc==0 && addr) {
         uintptr_t resolved = addr;
-        if(kind!=WEFT_SYM_KIND_DATA)
+        /* Host function bridges only apply to function-kind lookups.  DATA
+         * and UNKNOWN lookups (notably guest dlsym of a hostdata symbol whose
+         * address may also have a stale alternate) must keep the raw data
+         * address. */
+        if(kind==WEFT_SYM_KIND_FUNC)
             resolved = (uintptr_t)getAlternate((void*)addr);
         *start = resolved;
         if(end) *end = resolved + (rend>addr ? (rend-addr) : (sz?sz:1));
@@ -563,7 +567,7 @@ EXPORTDYN
 uintptr_t FindGlobalSymbol(lib_t *maplib, const char* name, int version, const char* vername, int veropt)
 {
     uintptr_t start = 0, end = 0;
-    if(GetGlobalSymbolStartEnd(maplib, name, &start, &end, (void*)1, version, vername, veropt, NULL))
+    if(GetGlobalSymbolStartEnd(maplib, name, &start, &end, (void*)1, version, vername, veropt, NULL) == 1)
         return start;
     return 0;
 }
@@ -774,7 +778,7 @@ int GetGlobalSymbolStartEndKind(lib_t *maplib, const char* name, uintptr_t* star
     } else {
         int rr = weft_symbol_resolver_lookup(name, self, kind, start, end, NULL);
         if(rr<0)
-            return 0;
+            return -1;
         if(rr>0) {
             if(elfsym) *elfsym = NULL;
             found = 1;
@@ -860,7 +864,7 @@ int GetGlobalWeakSymbolStartEndKind(lib_t *maplib, const char* name, uintptr_t* 
     } else {
         int rr = weft_symbol_resolver_lookup(name, self, kind, start, end, NULL);
         if(rr<0)
-            return 0;
+            return -1;
         if(rr>0) {
             if(elfsym) *elfsym = NULL;
             found = 1;

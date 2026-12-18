@@ -899,33 +899,262 @@ extern int box64_quit;
 extern int box64_exit_code;
 
 /* ----------------- embedded Weft engine signal coexistence ----------------- */
+void my_box64signalhandler(int32_t sig, siginfo_t* info, void* ucntx);
+void my_sigactionhandler(int32_t sig, siginfo_t* info, void* ucntx);
+
 static int weft_embed_active = 0;
 static int weft_embed_host_dispatch = 0;
 static int weft_embed_installed = 0;
 static void* weft_embed_engine_base = NULL;
-static struct sigaction weft_embed_saved[4];
-static int weft_embed_saved_valid[4];
+/* Per-native-signal original disposition saved before the first host-visible
+ * modification by Weft/guest, plus the last disposition Weft wrote. Both are
+ * indexed by native signal number (1..MAX_SIGNAL). */
+static struct sigaction weft_embed_orig[MAX_SIGNAL + 1];
+static int weft_embed_orig_valid[MAX_SIGNAL + 1];
+static unsigned int weft_embed_orig_seq[MAX_SIGNAL + 1];
+static struct sigaction weft_embed_written[MAX_SIGNAL + 1];
+static int weft_embed_written_valid[MAX_SIGNAL + 1];
+static pthread_mutex_t weft_embed_lock = PTHREAD_MUTEX_INITIALIZER;
 static const int weft_embed_sig_table[4] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT };
 
-static int weft_embed_sig_index(int native_sig)
+/*
+ * Signal-handler fast-path / lifecycle note (task 6.4 boundary):
+ * weft_signal_chain_host() may run inside a real host signal handler, so it
+ * must never take weft_embed_lock or allocate.  The saved original action is
+ * published with a per-slot sequence lock below; readers copy the struct and
+ * retry if a concurrent configure/init write overlaps.  The remaining process
+ * lifecycle race (signal delivery racing engine configure/cleanup on another
+ * thread, including the plain active/host_dispatch flags) is intentionally
+ * left for task 6.4's engine active-pin/closing protocol; this path stays
+ * lock-free and allocation-free. */
+
+static int weft_embed_sig_slot(int native_sig)
 {
-    for (int i = 0; i < 4; ++i)
-        if (weft_embed_sig_table[i] == native_sig)
-            return i;
-    return -1;
+    if (native_sig <= 0 || native_sig > MAX_SIGNAL)
+        return 0;
+#ifdef NSIG
+    if (native_sig >= NSIG)
+        return 0;
+#endif
+    return native_sig;
+}
+
+static int weft_embed_action_is_weft(const struct sigaction* act)
+{
+    if (!act)
+        return 0;
+    if (act->sa_flags & SA_SIGINFO) {
+        void* h = (void*)act->sa_sigaction;
+        return h == (void*)my_box64signalhandler ||
+               h == (void*)my_sigactionhandler;
+    }
+    return act->sa_handler == (sighandler_t)my_box64signalhandler ||
+           act->sa_handler == (sighandler_t)my_sigactionhandler;
+}
+
+static int weft_embed_mask_equal(const sigset_t* a, const sigset_t* b)
+{
+#ifdef NSIG
+    for (int sig = 1; sig < NSIG; ++sig) {
+        int in_a = sigismember(a, sig);
+        int in_b = sigismember(b, sig);
+        if (in_a != in_b)
+            return 0;
+    }
+    return 1;
+#else
+    return memcmp(a, b, sizeof(*a)) == 0;
+#endif
+}
+
+static int weft_embed_action_matches(const struct sigaction* a,
+                                     const struct sigaction* b)
+{
+    /* Full disposition compare: handler pointer (including SIG_DFL/SIG_IGN
+     * and SA_SIGINFO+NULL), SA_SIGINFO/flags, mask and restorer.  A host that
+     * keeps the same handler pointer but changes flags/mask must not be
+     * overwritten by unload. */
+    if (a->sa_flags != b->sa_flags)
+        return 0;
+    if (a->sa_flags & SA_SIGINFO) {
+        if (a->sa_sigaction != b->sa_sigaction)
+            return 0;
+    } else if (a->sa_handler != b->sa_handler) {
+        return 0;
+    }
+    if (!weft_embed_mask_equal(&a->sa_mask, &b->sa_mask))
+        return 0;
+    if (a->sa_restorer != b->sa_restorer)
+        return 0;
+    return 1;
+}
+
+static void weft_embed_publish_orig_locked(int slot,
+                                           const struct sigaction* act)
+{
+    unsigned int seq = __atomic_load_n(&weft_embed_orig_seq[slot],
+                                       __ATOMIC_RELAXED);
+    __atomic_store_n(&weft_embed_orig_seq[slot], seq + 1u, __ATOMIC_RELEASE);
+    weft_embed_orig[slot] = *act;
+    __atomic_store_n(&weft_embed_orig_seq[slot], seq + 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&weft_embed_orig_valid[slot], 1, __ATOMIC_RELEASE);
+}
+
+static int weft_embed_load_orig(int slot, struct sigaction* out)
+{
+    for (int tries = 0; tries < 8; ++tries) {
+        if (!__atomic_load_n(&weft_embed_orig_valid[slot], __ATOMIC_ACQUIRE))
+            return 0;
+        unsigned int seq1 = __atomic_load_n(&weft_embed_orig_seq[slot],
+                                            __ATOMIC_ACQUIRE);
+        if (seq1 & 1u)
+            continue;
+        *out = weft_embed_orig[slot];
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        unsigned int seq2 = __atomic_load_n(&weft_embed_orig_seq[slot],
+                                            __ATOMIC_ACQUIRE);
+        if (seq1 == seq2)
+            return 1;
+    }
+    return 0;
+}
+
+static void weft_embed_kernel_to_action(const struct kernel_sigaction* k,
+                                        struct sigaction* act)
+{
+    memset(act, 0, sizeof(*act));
+    act->sa_flags = k->sa_flags;
+    act->sa_sigaction = (void (*)(int, siginfo_t*, void*))k->k_sa_handler;
+    size_t n = sizeof(k->sa_mask) < sizeof(act->sa_mask)
+                   ? sizeof(k->sa_mask)
+                   : sizeof(act->sa_mask);
+    memcpy(&act->sa_mask, &k->sa_mask, n);
+}
+
+static void weft_embed_action_to_kernel(const struct sigaction* act,
+                                        struct kernel_sigaction* k)
+{
+    memset(k, 0, sizeof(*k));
+    k->k_sa_handler = (void (*)(int))act->sa_sigaction;
+    k->sa_flags = act->sa_flags;
+    k->sa_restorer = act->sa_restorer;
+    size_t n = sizeof(k->sa_mask) < sizeof(act->sa_mask)
+                   ? sizeof(k->sa_mask)
+                   : sizeof(act->sa_mask);
+    memcpy(&k->sa_mask, &act->sa_mask, n);
+}
+
+static int weft_embed_query_action(int sig, struct sigaction* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (sig == 32 || sig == 33) {
+        struct kernel_sigaction k;
+        memset(&k, 0, sizeof(k));
+        if (syscall(__NR_rt_sigaction, sig, NULL, &k, (size_t)8) != 0)
+            return -1;
+        weft_embed_kernel_to_action(&k, out);
+        return 0;
+    }
+    return sigaction(sig, NULL, out);
+}
+
+static int weft_embed_restore_action(int sig, const struct sigaction* orig)
+{
+    int ret = sigaction(sig, orig, NULL);
+    if (ret != 0 && (sig == 32 || sig == 33)) {
+        struct kernel_sigaction k;
+        weft_embed_action_to_kernel(orig, &k);
+        if (syscall(__NR_rt_sigaction, sig, &k, NULL, (size_t)8) == 0)
+            ret = 0;
+    }
+    return ret;
+}
+
+static void weft_embed_clear_table(void)
+{
+    pthread_mutex_lock(&weft_embed_lock);
+    for (int i = 0; i <= MAX_SIGNAL; ++i) {
+        __atomic_store_n(&weft_embed_orig_valid[i], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&weft_embed_written_valid[i], 0, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&weft_embed_lock);
+}
+
+static void weft_embed_restore_all(void)
+{
+    pthread_mutex_lock(&weft_embed_lock);
+    for (int sig = 1; sig <= MAX_SIGNAL; ++sig) {
+        int slot = weft_embed_sig_slot(sig);
+        if (!slot)
+            continue;
+        if (__atomic_load_n(&weft_embed_orig_valid[slot], __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&weft_embed_written_valid[slot], __ATOMIC_ACQUIRE)) {
+            struct sigaction cur;
+            if (weft_embed_query_action(sig, &cur) == 0 &&
+                weft_embed_action_matches(&cur, &weft_embed_written[slot])) {
+                (void)weft_embed_restore_action(sig, &weft_embed_orig[slot]);
+            }
+        }
+        __atomic_store_n(&weft_embed_written_valid[slot], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&weft_embed_orig_valid[slot], 0, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&weft_embed_lock);
+}
+
+/* Save the host original disposition on first modification and remember the
+ * disposition Weft actually wrote for conditional restore at unload. */
+static int weft_embed_host_sigaction(int host_sig,
+                                     const struct sigaction* newact,
+                                     struct sigaction* old_out)
+{
+    if (!newact || !weft_embed_active)
+        return sigaction(host_sig, newact, old_out);
+    int slot = weft_embed_sig_slot(host_sig);
+    if (!slot)
+        return sigaction(host_sig, newact, old_out);
+    pthread_mutex_lock(&weft_embed_lock);
+    struct sigaction old;
+    memset(&old, 0, sizeof(old));
+    int ret = sigaction(host_sig, newact, &old);
+    if (ret == 0) {
+        if (old_out)
+            *old_out = old;
+        if (!__atomic_load_n(&weft_embed_orig_valid[slot],
+                             __ATOMIC_ACQUIRE)) {
+            weft_embed_publish_orig_locked(slot, &old);
+        }
+        struct sigaction cur;
+        if (weft_embed_query_action(host_sig, &cur) != 0)
+            cur = *newact;
+        weft_embed_written[slot] = cur;
+        __atomic_store_n(&weft_embed_written_valid[slot], 1,
+                         __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&weft_embed_lock);
+    return ret;
 }
 
 void weft_signal_helper_configure(int embedded, int host_dispatch)
 {
-    weft_embed_active = embedded ? 1 : 0;
-    weft_embed_host_dispatch = host_dispatch ? 1 : 0;
-    if (!weft_embed_active) {
+    if (!embedded) {
+        if (weft_embed_active)
+            weft_embed_restore_all();
+        else
+            weft_embed_clear_table();
+        weft_embed_active = 0;
+        weft_embed_host_dispatch = 0;
         weft_embed_installed = 0;
         weft_embed_engine_base = NULL;
-        for (int i = 0; i < 4; ++i)
-            weft_embed_saved_valid[i] = 0;
         return;
     }
+    if (weft_embed_active)
+        weft_embed_restore_all();
+    else
+        weft_embed_clear_table();
+    weft_embed_active = 1;
+    weft_embed_host_dispatch = host_dispatch ? 1 : 0;
+    weft_embed_installed = 0;
+    weft_embed_engine_base = NULL;
     Dl_info dli;
     memset(&dli, 0, sizeof(dli));
     if (dladdr((void*)&weft_signal_helper_configure, &dli))
@@ -935,6 +1164,75 @@ void weft_signal_helper_configure(int embedded, int host_dispatch)
 int weft_signal_helper_is_embedded(void)
 {
     return weft_embed_active;
+}
+
+/* Shared synthetic host-ucontext builder for EmitSignal and chain_host.
+ * Fills the host ucontext's PC/SP and a deterministic GPR mapping from the
+ * guest x86_64 emulator state so SA_SIGINFO host handlers observe the guest
+ * fault context on x86_64 and LoongArch64 hosts alike.  Other host arches
+ * keep the valid getcontext()-initialized context. */
+void weft_signal_fill_host_ucontext(ucontext_t* uc, x64emu_t* emu)
+{
+    if (!uc)
+        return;
+    memset(uc, 0, sizeof(*uc));
+    if (getcontext(uc) != 0)
+        memset(uc, 0, sizeof(*uc));
+    if (!emu)
+        return;
+#if defined(__x86_64__)
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)emu->ip.q[0];
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)emu->regs[_SP].q[0];
+    uc->uc_mcontext.gregs[REG_RBP] = (greg_t)emu->regs[_BP].q[0];
+    uc->uc_mcontext.gregs[REG_RAX] = (greg_t)emu->regs[_AX].q[0];
+    uc->uc_mcontext.gregs[REG_RBX] = (greg_t)emu->regs[_BX].q[0];
+    uc->uc_mcontext.gregs[REG_RCX] = (greg_t)emu->regs[_CX].q[0];
+    uc->uc_mcontext.gregs[REG_RDX] = (greg_t)emu->regs[_DX].q[0];
+    uc->uc_mcontext.gregs[REG_RSI] = (greg_t)emu->regs[_SI].q[0];
+    uc->uc_mcontext.gregs[REG_RDI] = (greg_t)emu->regs[_DI].q[0];
+    uc->uc_mcontext.gregs[REG_R8] = (greg_t)emu->regs[_R8].q[0];
+    uc->uc_mcontext.gregs[REG_R9] = (greg_t)emu->regs[_R9].q[0];
+    uc->uc_mcontext.gregs[REG_R10] = (greg_t)emu->regs[_R10].q[0];
+    uc->uc_mcontext.gregs[REG_R11] = (greg_t)emu->regs[_R11].q[0];
+    uc->uc_mcontext.gregs[REG_R12] = (greg_t)emu->regs[_R12].q[0];
+    uc->uc_mcontext.gregs[REG_R13] = (greg_t)emu->regs[_R13].q[0];
+    uc->uc_mcontext.gregs[REG_R14] = (greg_t)emu->regs[_R14].q[0];
+    uc->uc_mcontext.gregs[REG_R15] = (greg_t)emu->regs[_R15].q[0];
+#elif defined(LA64) || defined(__loongarch64)
+    /* Linux loongarch64 ucontext_t/mcontext_t fields:
+     *   __pc; __gregs[32] (r0 zero, r1 ra, r3 sp, r4-r11 a0-a7,
+     *   r12-r20 t0-t8, r21 reserved, r22 fp, r23-r31 s0-s8).
+     * Use the box64 LA64 dynarec x86-register mapping for the guest GPRs,
+     * and mirror guest RSP into the native ABI SP slot r3 (and r11, which
+     * is x86 RSP in that mapping). */
+    memset(uc->uc_mcontext.__gregs, 0, sizeof(uc->uc_mcontext.__gregs));
+    uc->uc_mcontext.__pc = (unsigned long long)emu->ip.q[0];
+    uc->uc_mcontext.__gregs[3] = (unsigned long long)emu->regs[_SP].q[0];
+    uc->uc_mcontext.__gregs[4] = (unsigned long long)emu->regs[_DI].q[0];
+    uc->uc_mcontext.__gregs[5] = (unsigned long long)emu->regs[_SI].q[0];
+    uc->uc_mcontext.__gregs[6] = (unsigned long long)emu->regs[_DX].q[0];
+    uc->uc_mcontext.__gregs[7] = (unsigned long long)emu->regs[_CX].q[0];
+    uc->uc_mcontext.__gregs[8] = (unsigned long long)emu->regs[_R8].q[0];
+    uc->uc_mcontext.__gregs[9] = (unsigned long long)emu->regs[_R9].q[0];
+    uc->uc_mcontext.__gregs[10] = (unsigned long long)emu->regs[_BX].q[0];
+    uc->uc_mcontext.__gregs[11] = (unsigned long long)emu->regs[_SP].q[0];
+    uc->uc_mcontext.__gregs[12] = (unsigned long long)emu->regs[_AX].q[0];
+    uc->uc_mcontext.__gregs[13] = (unsigned long long)emu->regs[_BP].q[0];
+    uc->uc_mcontext.__gregs[22] = (unsigned long long)emu->regs[_BP].q[0];
+    uc->uc_mcontext.__gregs[23] = (unsigned long long)emu->regs[_R10].q[0];
+    uc->uc_mcontext.__gregs[24] = (unsigned long long)emu->regs[_R11].q[0];
+    uc->uc_mcontext.__gregs[25] = (unsigned long long)emu->regs[_R12].q[0];
+    uc->uc_mcontext.__gregs[26] = (unsigned long long)emu->regs[_R13].q[0];
+    uc->uc_mcontext.__gregs[27] = (unsigned long long)emu->regs[_R14].q[0];
+    uc->uc_mcontext.__gregs[28] = (unsigned long long)emu->regs[_R15].q[0];
+    uc->uc_mcontext.__gregs[29] = (unsigned long long)emu->ip.q[0];
+    uc->uc_mcontext.__gregs[30] = (unsigned long long)emu->eflags.x64;
+#endif
+}
+
+static void weft_embed_fill_fallback_ucontext(ucontext_t* uc)
+{
+    weft_signal_fill_host_ucontext(uc, thread_get_emu_no_create());
 }
 
 static int weft_embedded_guest_context(int native_sig, siginfo_t* info, void* ucntx)
@@ -970,30 +1268,78 @@ static int weft_embedded_guest_context(int native_sig, siginfo_t* info, void* uc
 
 void weft_signal_chain_host(int native_sig, siginfo_t* info, void* ucntx)
 {
-    int idx = weft_embed_sig_index(native_sig);
-    if (idx >= 0 && weft_embed_saved_valid[idx]) {
-        struct sigaction saved = weft_embed_saved[idx];
-        if (saved.sa_flags & SA_RESETHAND) {
-            struct sigaction defact;
-            memset(&defact, 0, sizeof(defact));
-            defact.sa_handler = SIG_DFL;
-            sigemptyset(&defact.sa_mask);
-            sigaction(native_sig, &defact, NULL);
+    struct sigaction chosen;
+    int have_action = 0;
+    int slot = weft_embed_sig_slot(native_sig);
+
+    memset(&chosen, 0, sizeof(chosen));
+    if (weft_embed_host_dispatch) {
+        /* host_dispatch_signal=1: the host owns the live disposition.  Query
+         * it first so a host handler replaced after a guest modification is
+         * never bypassed by a stale saved original. */
+        struct sigaction live;
+        int live_ok = (weft_embed_query_action(native_sig, &live) == 0);
+        if (live_ok && !weft_embed_action_is_weft(&live)) {
+            chosen = live;
+            have_action = 1;
+        } else if (!live_ok && slot &&
+                   weft_embed_load_orig(slot, &chosen) &&
+                   !weft_embed_action_is_weft(&chosen)) {
+            have_action = 1;
+        } else if (live_ok && slot &&
+                   weft_embed_load_orig(slot, &chosen) &&
+                   !weft_embed_action_is_weft(&chosen)) {
+            /* Live handler is one of Weft's own dispatchers: avoid recursion
+             * by falling back to the saved host original when available. */
+            have_action = 1;
         }
-        if (saved.sa_flags & SA_SIGINFO) {
-            if (saved.sa_sigaction == NULL ||
-                (void*)saved.sa_sigaction == (void*)SIG_DFL)
-                goto weft_chain_default;
-            if ((void*)saved.sa_sigaction == (void*)SIG_IGN)
-                return;
-            saved.sa_sigaction(native_sig, info, ucntx);
-            return;
+    } else if (slot && weft_embed_load_orig(slot, &chosen) &&
+               !weft_embed_action_is_weft(&chosen)) {
+        have_action = 1;
+    }
+    if (!have_action && !weft_embed_host_dispatch) {
+        /* Default mode and any signal Weft did not previously save: query
+         * the host's live disposition instead of assuming SIG_DFL. */
+        struct sigaction live;
+        if (weft_embed_query_action(native_sig, &live) == 0 &&
+            !weft_embed_action_is_weft(&live)) {
+            chosen = live;
+            have_action = 1;
         }
-        if (saved.sa_handler == SIG_IGN)
+    }
+    if (have_action && (chosen.sa_flags & SA_RESETHAND)) {
+        struct sigaction defact;
+        memset(&defact, 0, sizeof(defact));
+        defact.sa_handler = SIG_DFL;
+        sigemptyset(&defact.sa_mask);
+        sigaction(native_sig, &defact, NULL);
+    }
+    if (have_action && (chosen.sa_flags & SA_SIGINFO)) {
+        if ((void*)chosen.sa_sigaction == (void*)SIG_IGN)
             return;
-        if (saved.sa_handler == SIG_DFL || saved.sa_handler == NULL)
+        if (chosen.sa_sigaction == NULL ||
+            (void*)chosen.sa_sigaction == (void*)SIG_DFL)
             goto weft_chain_default;
-        saved.sa_handler(native_sig);
+        siginfo_t local_info;
+        if (!info) {
+            memset(&local_info, 0, sizeof(local_info));
+            local_info.si_signo = native_sig;
+            info = &local_info;
+        }
+        ucontext_t local_uc;
+        if (!ucntx) {
+            weft_embed_fill_fallback_ucontext(&local_uc);
+            ucntx = &local_uc;
+        }
+        chosen.sa_sigaction(native_sig, info, ucntx);
+        return;
+    }
+    if (have_action) {
+        if (chosen.sa_handler == SIG_IGN)
+            return;
+        if (chosen.sa_handler == SIG_DFL || chosen.sa_handler == NULL)
+            goto weft_chain_default;
+        chosen.sa_handler(native_sig);
         return;
     }
 weft_chain_default:
@@ -1729,11 +2075,24 @@ EXPORT sighandler_t my_signal(x64emu_t* emu, int signum, sighandler_t handler)
         struct sigaction oldact = {0};
         newact.sa_flags = SA_SIGINFO | SA_RESTART;
         newact.sa_sigaction = MY_SIGHANDLER;
-        if(sigaction(signal_from_x64(signum), &newact, &oldact)<0)
+        if(weft_embed_host_sigaction(signal_from_x64(signum), &newact, &oldact)<0)
             return SIG_ERR;
         return oldact.sa_handler;
-    } else
-        return signal(signal_from_x64(signum), handler);
+    } else {
+        int host_sig = signal_from_x64(signum);
+        if (!weft_embed_active)
+            return signal(host_sig, handler);
+        struct sigaction newact = {0};
+        struct sigaction oldact = {0};
+        newact.sa_handler = handler;
+        newact.sa_flags = SA_RESTART;
+        sigemptyset(&newact.sa_mask);
+        if (weft_embed_host_sigaction(host_sig, &newact, &oldact) < 0)
+            return SIG_ERR;
+        if (oldact.sa_flags & SA_SIGINFO)
+            return (sighandler_t)oldact.sa_sigaction;
+        return oldact.sa_handler;
+    }
 }
 EXPORT sighandler_t my___sysv_signal(x64emu_t* emu, int signum, sighandler_t handler) __attribute__((alias("my_signal")));
 EXPORT sighandler_t my_sysv_signal(x64emu_t* emu, int signum, sighandler_t handler) __attribute__((alias("my_signal")));    // not completely exact
@@ -1784,7 +2143,7 @@ int EXPORT my_sigaction(x64emu_t* emu, int signum, const x64_sigaction_t *act, x
     }
     int ret = 0;
     if (!box64_signal)
-        ret = sigaction(signal_from_x64(signum), act?&newact:NULL, oldact?&old:NULL);
+        ret = weft_embed_host_sigaction(signal_from_x64(signum), act?&newact:NULL, oldact?&old:NULL);
     if (oldact && !box64_signal) {
         oldact->sa_flags = old.sa_flags;
         oldact->sa_mask = old.sa_mask;
@@ -1850,7 +2209,31 @@ int EXPORT my_syscall_rt_sigaction(x64emu_t* emu, int signum, const x64_sigactio
             my_context->onstack[signum] = (act->sa_flags & SA_ONSTACK) ? 1 : 0;
         }
 
-        int ret = syscall(__NR_rt_sigaction, signum, act ? &newact : NULL, oldact ? &old : NULL, kernel_sigsetsize);
+        int slot = (weft_embed_active && act) ? weft_embed_sig_slot(signum) : 0;
+        if (slot)
+            pthread_mutex_lock(&weft_embed_lock);
+        struct kernel_sigaction* oldp = (act || oldact) ? &old : NULL;
+        int ret = syscall(__NR_rt_sigaction, signum, act ? &newact : NULL, oldp, kernel_sigsetsize);
+        if (slot && ret == 0) {
+            if (!__atomic_load_n(&weft_embed_orig_valid[slot],
+                                 __ATOMIC_ACQUIRE)) {
+                struct sigaction saved;
+                weft_embed_kernel_to_action(&old, &saved);
+                weft_embed_publish_orig_locked(slot, &saved);
+            }
+            struct kernel_sigaction kcur;
+            memset(&kcur, 0, sizeof(kcur));
+            if (syscall(__NR_rt_sigaction, signum, NULL, &kcur,
+                        kernel_sigsetsize) == 0)
+                weft_embed_kernel_to_action(&kcur, &weft_embed_written[slot]);
+            else
+                weft_embed_kernel_to_action(&newact,
+                                            &weft_embed_written[slot]);
+            __atomic_store_n(&weft_embed_written_valid[slot], 1,
+                             __ATOMIC_RELEASE);
+        }
+        if (slot)
+            pthread_mutex_unlock(&weft_embed_lock);
         if(oldact && ret==0) {
             oldact->sa_flags = old.sa_flags;
             memcpy(&oldact->sa_mask, &old.sa_mask, kernel_sigsetsize);
@@ -1901,7 +2284,7 @@ int EXPORT my_syscall_rt_sigaction(x64emu_t* emu, int signum, const x64_sigactio
         int ret = 0;
 
         if (!box64_signal)
-            ret = sigaction(signal_from_x64(signum), act?&newact:NULL, oldact?&old:NULL);
+            ret = weft_embed_host_sigaction(signal_from_x64(signum), act?&newact:NULL, oldact?&old:NULL);
         if (oldact && ret == 0 && !box64_signal) {
             oldact->sa_flags = old.sa_flags;
             memcpy(&oldact->sa_mask, &old.sa_mask, sigsetsize > 8 ? 8 : sigsetsize);
@@ -2171,6 +2554,7 @@ static void atfork_child_dynarec_prot(void)
     pthread_mutexattr_destroy(&attr);
     #endif
     #endif
+    pthread_mutex_init(&weft_embed_lock, NULL);
 }
 static pthread_once_t signal_atfork_once = PTHREAD_ONCE_INIT;
 static void register_signal_atfork_once(void)
@@ -2195,17 +2579,14 @@ void init_signal_helper(box64context_t* context)
                 for (int i = 0; i < 4; ++i) {
                     struct sigaction oldact;
                     memset(&oldact, 0, sizeof(oldact));
-                    if (sigaction(weft_embed_sig_table[i], NULL, &oldact) == 0) {
-                        weft_embed_saved[i] = oldact;
-                        weft_embed_saved_valid[i] = 1;
-                    } else {
-                        memset(&weft_embed_saved[i], 0, sizeof(weft_embed_saved[i]));
-                        weft_embed_saved_valid[i] = 0;
+                    if (weft_embed_host_sigaction(weft_embed_sig_table[i],
+                                                  &action, &oldact) < 0) {
+                        printf_log(LOG_DEBUG,
+                                   "Weft signal helper: cannot install handler for %d\n",
+                                   weft_embed_sig_table[i]);
                     }
                 }
             }
-            for (int i = 0; i < 4; ++i)
-                sigaction(weft_embed_sig_table[i], &action, NULL);
             weft_embed_installed = 1;
         }
         // host_dispatch_signal=1: leave host handlers untouched.
@@ -2226,24 +2607,7 @@ void init_signal_helper(box64context_t* context)
 void fini_signal_helper()
 {
     if (weft_embed_active) {
-        if (weft_embed_installed && !weft_embed_host_dispatch) {
-            for (int i = 0; i < 4; ++i) {
-                int sig = weft_embed_sig_table[i];
-                if (weft_embed_saved_valid[i]) {
-                    struct sigaction cur;
-                    memset(&cur, 0, sizeof(cur));
-                    if (sigaction(sig, NULL, &cur) == 0 &&
-                        (cur.sa_flags & SA_SIGINFO) &&
-                        cur.sa_sigaction == my_box64signalhandler) {
-                        sigaction(sig, &weft_embed_saved[i], NULL);
-                    }
-                }
-                weft_embed_saved_valid[i] = 0;
-            }
-        } else {
-            for (int i = 0; i < 4; ++i)
-                weft_embed_saved_valid[i] = 0;
-        }
+        weft_embed_restore_all();
         weft_embed_installed = 0;
         weft_embed_active = 0;
         weft_embed_host_dispatch = 0;

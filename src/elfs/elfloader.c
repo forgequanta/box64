@@ -694,9 +694,14 @@ static int RelocateElfRELA(lib_t *maplib, lib_t *local_maplib, int bindnow, int 
             printf_log(LOG_DEBUG, "Symbol %s from %s is PROTECTED\n", symname, head->name);
         } else {
             if(bind==STB_GNU_UNIQUE) {
-                GetGlobalSymbolStartEndKind(maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
-                if(!offs && !end && local_maplib)
-                    GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
+                int lk = GetGlobalSymbolStartEndKind(maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
+                if(lk<0)
+                    return -1;
+                if(!offs && !end && local_maplib) {
+                    lk = GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
+                    if(lk<0)
+                        return -1;
+                }
             } else if(bind==STB_LOCAL) {
                 if(!symname || !symname[0]) {
                     offs = sym->st_value + head->delta;
@@ -715,12 +720,22 @@ static int RelocateElfRELA(lib_t *maplib, lib_t *local_maplib, int bindnow, int 
                         GetLocalSymbolStartEnd(local_maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym);
                 }
             } else {
-                if(!offs && !end && local_maplib && deepbind)
-                    GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
-                if(!offs && !end)
-                    GetGlobalSymbolStartEndKind(maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
-                if(!offs && !end && local_maplib && !deepbind)
-                    GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
+                int lk = 0;
+                if(!offs && !end && local_maplib && deepbind) {
+                    lk = GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
+                    if(lk<0)
+                        return -1;
+                }
+                if(!offs && !end) {
+                    lk = GetGlobalSymbolStartEndKind(maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
+                    if(lk<0)
+                        return -1;
+                }
+                if(!offs && !end && local_maplib && !deepbind) {
+                    lk = GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, head, version, vername, veropt, (void**)&elfsym, sym_kind);
+                    if(lk<0)
+                        return -1;
+                }
             }
         }
         sym_elf = FindElfSymbol(my_context, elfsym);
@@ -2287,19 +2302,62 @@ EXPORT void PltResolver64(x64emu_t* emu)
         if(!offs && !end && local_maplib && !deepbind)
             GetLocalSymbolStartEnd(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym);
     } else if(bind==STB_WEAK) {
-        if(local_maplib && deepbind)
-            GetGlobalWeakSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
-        else
-            GetGlobalWeakSymbolStartEndKind(my_context->maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
-        if(!offs && !end && local_maplib && !deepbind)
-            GetGlobalWeakSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+        int lk;
+        if(local_maplib && deepbind) {
+            lk = GetGlobalWeakSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+            if(lk<0) {
+                weft_plt_unresolved_abort = 1;
+                emu->quit = 1;
+                R_RIP = 0;
+                return;
+            }
+        } else {
+            lk = GetGlobalWeakSymbolStartEndKind(my_context->maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+            if(lk<0) {
+                weft_plt_unresolved_abort = 1;
+                emu->quit = 1;
+                R_RIP = 0;
+                return;
+            }
+        }
+        if(!offs && !end && local_maplib && !deepbind) {
+            lk = GetGlobalWeakSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+            if(lk<0) {
+                weft_plt_unresolved_abort = 1;
+                emu->quit = 1;
+                R_RIP = 0;
+                return;
+            }
+        }
     } else {
-        if(!offs && !end && local_maplib && deepbind)
-            GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
-        if(!offs && !end)
-            GetGlobalSymbolStartEndKind(my_context->maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
-        if(!offs && !end && local_maplib && !deepbind)
-            GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+        int lk;
+        if(!offs && !end && local_maplib && deepbind) {
+            lk = GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+            if(lk<0) {
+                weft_plt_unresolved_abort = 1;
+                emu->quit = 1;
+                R_RIP = 0;
+                return;
+            }
+        }
+        if(!offs && !end) {
+            lk = GetGlobalSymbolStartEndKind(my_context->maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+            if(lk<0) {
+                weft_plt_unresolved_abort = 1;
+                emu->quit = 1;
+                R_RIP = 0;
+                return;
+            }
+        }
+        if(!offs && !end && local_maplib && !deepbind) {
+            lk = GetGlobalSymbolStartEndKind(local_maplib, symname, &offs, &end, h, version, vername, veropt, (void**)&elfsym, WEFT_SYM_KIND_FUNC);
+            if(lk<0) {
+                weft_plt_unresolved_abort = 1;
+                emu->quit = 1;
+                R_RIP = 0;
+                return;
+            }
+        }
     }
     if (!offs) {
         printf_log(LOG_NONE, "Error: PltResolver: Symbol %s%s(%sver %d: %s%s%s) not found, cannot apply R_X86_64_JUMP_SLOT %p in %s (local_maplib=%p, global maplib=%p, deepbind=%d)\n", (bind==STB_LOCAL)?"Local ":((bind==STB_WEAK)?"Weak ":""), symname, veropt?"opt":"", version, symname, vername?"@":"", vername?vername:"", p, (h && h->name)?h->name:"???", local_maplib, my_context->maplib, deepbind);

@@ -17,6 +17,7 @@
 #include "emu/x64emu_private.h"
 #include "box64context.h"
 #include "librarian.h"
+#include "elfloader.h"
 
 const char* libpthreadName = "libpthread.so.0";
 #define ALTNAME "libc.so"
@@ -38,6 +39,28 @@ const char* libpthreadName = "libpthread.so.0";
 //    return 0;   // faking success
 //}
 
+static void* atfork_callback_owner(void* prepare, void* parent, void* child)
+{
+    if(!my_context)
+        return NULL;
+    if(prepare) {
+        elfheader_t* h = FindElfAddress(my_context, (uintptr_t)prepare);
+        if(h)
+            return h;
+    }
+    if(parent) {
+        elfheader_t* h = FindElfAddress(my_context, (uintptr_t)parent);
+        if(h)
+            return h;
+    }
+    if(child) {
+        elfheader_t* h = FindElfAddress(my_context, (uintptr_t)child);
+        if(h)
+            return h;
+    }
+    return NULL;
+}
+
 EXPORT int32_t my_pthread_atfork(x64emu_t *emu, void* prepare, void* parent, void* child)
 {
     (void)emu;
@@ -50,7 +73,7 @@ EXPORT int32_t my_pthread_atfork(x64emu_t *emu, void* prepare, void* parent, voi
     my_context->atforks[i].prepare = (uintptr_t)prepare;
     my_context->atforks[i].parent = (uintptr_t)parent;
     my_context->atforks[i].child = (uintptr_t)child;
-    my_context->atforks[i].handle = NULL;
+    my_context->atforks[i].handle = atfork_callback_owner(prepare, parent, child);
     
     return 0;
 }

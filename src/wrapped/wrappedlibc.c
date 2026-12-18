@@ -3994,7 +3994,14 @@ EXPORT int32_t my___register_atfork(x64emu_t *emu, void* prepare, void* parent, 
     my_context->atforks[i].prepare = (uintptr_t)prepare;
     my_context->atforks[i].parent = (uintptr_t)parent;
     my_context->atforks[i].child = (uintptr_t)child;
-    my_context->atforks[i].handle = FindElfAddress(my_context, (uintptr_t)handle);
+    elfheader_t* owner = handle ? FindElfAddress(my_context, (uintptr_t)handle) : NULL;
+    if(!owner && prepare)
+        owner = FindElfAddress(my_context, (uintptr_t)prepare);
+    if(!owner && parent)
+        owner = FindElfAddress(my_context, (uintptr_t)parent);
+    if(!owner && child)
+        owner = FindElfAddress(my_context, (uintptr_t)child);
+    my_context->atforks[i].handle = owner;
     return 0;
 }
 
