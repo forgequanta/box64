@@ -3408,6 +3408,43 @@ int guestmem_guest_memory_allowed(uintptr_t addr, size_t len)
     return guestmem_window_contains(start, end);
 }
 
+int guestmem_guest_page_owned(uintptr_t addr)
+{
+    uint32_t flag = 0;
+    if(!mapallmem)
+        return 0;
+    LOCK_PROT_READ();
+    flag = rb_get(mapallmem, addr);
+    UNLOCK_PROT_READ();
+    return guestmem_flag_is_guest(flag);
+}
+
+int guestmem_guest_page_dontneed_prot(uintptr_t addr, uint32_t* out_prot)
+{
+    uint32_t flag = 0;
+    uint32_t prot = 0;
+    uintptr_t end = 0;
+    uintptr_t page = addr & ~(uintptr_t)(X86_PAGE_SIZE - 1);
+    int found = 0;
+    if(!mapallmem)
+        return 0;
+    LOCK_PROT_READ();
+    flag = rb_get(mapallmem, page);
+    if(flag == MEM_MMAP || flag == MEM_GUEST_FLAG) {
+        rbtree_t* tree = (box64_pagesize > X86_PAGE_SIZE && memprot_guest)
+                         ? memprot_guest : memprot;
+        if(tree && rb_get_end(tree, page, &prot, &end) &&
+           end >= page + X86_PAGE_SIZE) {
+            found = 1;
+            prot &= ~PROT_CUSTOM;
+        }
+    }
+    UNLOCK_PROT_READ();
+    if(found && out_prot)
+        *out_prot = prot;
+    return found;
+}
+
 int getMAllocated(uintptr_t addr)
 {
     return (rb_get(mapallmem, addr)&MEM_ALLOCATED);
@@ -3456,7 +3493,9 @@ static void init_guest_brk(void)
         return;
     }
     uintptr_t size = (uintptr_t)1 << 30;
-    void* p = box_mmap(NULL, size, PROT_READ|PROT_WRITE,
+    /* Reserve the whole arena PROT_NONE. Pages become RW only up to the
+     * current guest brk in guest_brk_update_protection(). */
+    void* p = box_mmap(NULL, size, PROT_NONE,
                        MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0);
     if(p==MAP_FAILED || !p) {
         printf_log(LOG_INFO, "Warning: cannot reserve guest brk arena (%s), using host program break\n", strerror(errno));
@@ -3465,10 +3504,134 @@ static void init_guest_brk(void)
     }
     guest_brk_base = (uintptr_t)p;
     guest_brk_end = guest_brk_base + size;
-    guest_brk_cur = guest_brk_base;
-    setProtection_guest(guest_brk_base, size, PROT_READ|PROT_WRITE);
+    __atomic_store_n(&guest_brk_cur, guest_brk_base, __ATOMIC_RELEASE);
+    /* Keep the whole arena tracked as guest-owned while all pages start
+     * inaccessible (PROT_NONE) until sbrk/brk grows the break. */
+    lockMmapMutex();
+    setProtection_guest(guest_brk_base, size, PROT_NONE);
+    setGuestProtection(guest_brk_base, size, PROT_NONE, 1);
+    unlockMmapMutex();
     printf_log(LOG_DEBUG, "Guest brk arena %p-%p\n", (void*)guest_brk_base, (void*)guest_brk_end);
     __atomic_store_n(&guest_brk_state, 1, __ATOMIC_RELEASE);
+}
+
+typedef struct guest_brk_change_s {
+    uintptr_t page;
+    int old_host_prot;
+} guest_brk_change_t;
+
+static int guest_brk_apply_protection(uintptr_t start, uintptr_t end, int prot)
+{
+    uintptr_t ps = box64_pagesize ? box64_pagesize : 4096;
+    uintptr_t page;
+    size_t count, changed = 0, i;
+
+    start = ALIGN_DOWN(start);
+    end = ALIGN(end);
+    if(start < guest_brk_base)
+        start = guest_brk_base;
+    if(end > guest_brk_end)
+        end = guest_brk_end;
+    if(start >= end)
+        return 0;
+    count = (size_t)((end - start) / ps);
+    if(!count)
+        return 0;
+    if(count > SIZE_MAX / sizeof(guest_brk_change_t)) {
+        errno = ENOMEM;
+        return -1;
+    }
+    guest_brk_change_t* changes = (guest_brk_change_t*)calloc(count, sizeof(guest_brk_change_t));
+    if(!changes) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    /* Two-phase update under mutex_mmap -> mutex_prot: only exact brk-owned
+     * pages (MEM_GUEST_FLAG) are touched. Remapped guest pages, stacks, ELF
+     * and other mappings keep their host protection and both tree flags. */
+    LOCK_PROT();
+    for(page = start; page < end; page += ps) {
+        uint32_t flag = 0;
+        uintptr_t fend = 0;
+        if(!mapallmem || !rb_get_end(mapallmem, page, &flag, &fend))
+            continue;
+        if(flag != MEM_GUEST_FLAG || fend < page + ps)
+            continue;   /* remapped or unmapped by the guest: preserve it */
+        uint32_t old_tree = memprot ? rb_get(memprot, page) : 0;
+        int old_host = (int)(old_tree & ~PROT_CUSTOM);
+        if((old_tree & PROT_CUSTOM) ||
+           !(old_host & (PROT_READ | PROT_WRITE | PROT_EXEC))) {
+            int probed = 0;
+            if(weft_os_page_prot(page, &probed))
+                old_host = probed;
+        }
+        changes[changed].page = page;
+        changes[changed].old_host_prot = old_host;
+        if(mprotect((void*)page, ps, prot) != 0) {
+            int saved_errno = errno ? errno : ENOMEM;
+            for(size_t j = changed; j > 0; --j) {
+                size_t idx = j - 1;
+                (void)mprotect((void*)changes[idx].page, ps,
+                               changes[idx].old_host_prot);
+            }
+            UNLOCK_PROT();
+            free(changes);
+            errno = saved_errno;
+            return -1;
+        }
+        ++changed;
+    }
+    for(i = 0; i < changed; ++i) {
+        uintptr_t p = changes[i].page;
+        rb_set(mapallmem, p, p + ps, MEM_GUEST_FLAG);
+        if(prot)
+            rb_set(memprot, p, p + ps, (uint32_t)prot);
+        else
+            rb_unset(memprot, p, p + ps);
+        if(box64_pagesize > X86_PAGE_SIZE && memprot_guest) {
+            rb_set(memprot_guest, p, p + ps, (uint32_t)prot & ~PROT_CUSTOM);
+            if(memprot_guest_dyn && !(prot & PROT_EXEC))
+                rb_unset(memprot_guest_dyn, p, p + ps);
+        }
+    }
+    UNLOCK_PROT();
+    #ifdef DYNAREC
+    if(changed && BOX64ENV(dynarec))
+        for(i = 0; i < changed; ++i)
+            updateDBHostProtectionForGuestRange(changes[i].page, ps);
+    #endif
+    free(changes);
+    return 0;
+}
+
+/* Apply the page-level delta between old and new guest brk values. Partial
+ * host pages containing the old/new break keep their existing protection so
+ * the still-valid prefix of the page stays accessible; newly exposed host
+ * pages become RW and fully released host pages become PROT_NONE. */
+static int guest_brk_update_protection(uintptr_t oldc, uintptr_t newc)
+{
+    uintptr_t from, to;
+    int prot;
+
+    if(newc > oldc) {
+        from = ALIGN(oldc);
+        to = ALIGN(newc);
+        prot = PROT_READ|PROT_WRITE;
+    } else if(newc < oldc) {
+        from = ALIGN(newc);
+        to = ALIGN(oldc);
+        prot = PROT_NONE;
+    } else {
+        return 0;
+    }
+    if(from < guest_brk_base)
+        from = guest_brk_base;
+    if(to > guest_brk_end)
+        to = guest_brk_end;
+    if(from >= to)
+        return 0;
+    return guest_brk_apply_protection(from, to, prot);
 }
 
 int guest_brk_is_active(void)
@@ -3480,16 +3643,28 @@ int guest_brk_is_active(void)
 
 int guest_brk_set(uintptr_t addr, uintptr_t* ret)
 {
+    uintptr_t oldc, newc;
+
     if(!guest_brk_is_active())
         return -1;
     if(!addr) {
-        if(ret) *ret = __atomic_load_n(&guest_brk_cur, __ATOMIC_RELAXED);
+        if(ret) *ret = __atomic_load_n(&guest_brk_cur, __ATOMIC_ACQUIRE);
         return 0;
     }
     if(addr < guest_brk_base || addr > guest_brk_end)
         return -1;
-    __atomic_store_n(&guest_brk_cur, addr, __ATOMIC_RELAXED);
-    if(ret) *ret = addr;
+    lockMmapMutex();
+    oldc = __atomic_load_n(&guest_brk_cur, __ATOMIC_ACQUIRE);
+    newc = addr;
+    if(guest_brk_update_protection(oldc, newc) != 0) {
+        int err = errno ? errno : ENOMEM;
+        unlockMmapMutex();
+        errno = err;
+        return -1;
+    }
+    __atomic_store_n(&guest_brk_cur, newc, __ATOMIC_RELEASE);
+    unlockMmapMutex();
+    if(ret) *ret = newc;
     return 0;
 }
 
@@ -3498,7 +3673,7 @@ uintptr_t guest_syscall_brk(uintptr_t addr)
     uintptr_t ret;
     if(guest_brk_is_active()) {
         if(guest_brk_set(addr, &ret))
-            return __atomic_load_n(&guest_brk_cur, __ATOMIC_RELAXED);
+            return __atomic_load_n(&guest_brk_cur, __ATOMIC_ACQUIRE);
         return ret;
     }
     return (uintptr_t)syscall(__NR_brk, addr);
@@ -3506,28 +3681,37 @@ uintptr_t guest_syscall_brk(uintptr_t addr)
 
 void* guest_sbrk(intptr_t inc)
 {
+    uintptr_t oldc, newc;
+
     if(!guest_brk_is_active())
         return sbrk(inc);
-    uintptr_t old, newc;
-    do {
-        old = __atomic_load_n(&guest_brk_cur, __ATOMIC_RELAXED);
-        if(inc >= 0) {
-            if((uintptr_t)inc > guest_brk_end - old) {
-                errno = ENOMEM;
-                return (void*)-1;
-            }
-            newc = old + (uintptr_t)inc;
-        } else {
-            uintptr_t dec = (uintptr_t)(-(inc+1)) + 1;
-            if(old < guest_brk_base + dec) {
-                errno = ENOMEM;
-                return (void*)-1;
-            }
-            newc = old - dec;
+    lockMmapMutex();
+    oldc = __atomic_load_n(&guest_brk_cur, __ATOMIC_ACQUIRE);
+    if(inc >= 0) {
+        if((uintptr_t)inc > guest_brk_end - oldc) {
+            unlockMmapMutex();
+            errno = ENOMEM;
+            return (void*)-1;
         }
-    } while(!__atomic_compare_exchange_n(&guest_brk_cur, &old, newc, 0,
-                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return (void*)old;
+        newc = oldc + (uintptr_t)inc;
+    } else {
+        uintptr_t dec = (uintptr_t)(-(inc+1)) + 1;
+        if(dec > oldc - guest_brk_base) {
+            unlockMmapMutex();
+            errno = ENOMEM;
+            return (void*)-1;
+        }
+        newc = oldc - dec;
+    }
+    if(guest_brk_update_protection(oldc, newc) != 0) {
+        int err = errno ? errno : ENOMEM;
+        unlockMmapMutex();
+        errno = err;
+        return (void*)-1;
+    }
+    __atomic_store_n(&guest_brk_cur, newc, __ATOMIC_RELEASE);
+    unlockMmapMutex();
+    return (void*)oldc;
 }
 #else
 int guest_brk_is_active(void)
@@ -4009,9 +4193,8 @@ static int needsWine64KBAlignment(void* addr)
     return box64_wine && box64_pagesize == X86_PAGE_SIZE && ((uintptr_t)addr & 0xffff);
 }
 #endif
-EXPORT void* box_mmap(void *addr, size_t length, int prot, int flags, int fd, ssize_t offset)
+void* box_mmap_locked(void *addr, size_t length, int prot, int flags, int fd, ssize_t offset)
 {
-    mutex_lock(&mutex_mmap);
     if(prot&PROT_WRITE)
         prot|=PROT_READ;    // PROT_READ is implicit with PROT_WRITE on i386
     int new_flags = flags;
@@ -4086,6 +4269,13 @@ EXPORT void* box_mmap(void *addr, size_t length, int prot, int flags, int fd, ss
         rb_set(mapallmem, (uintptr_t)ret, ALIGN((uintptr_t)ret + length), MEM_RESERVED);
         UNLOCK_PROT();
     }
+    return ret;
+}
+
+EXPORT void* box_mmap(void *addr, size_t length, int prot, int flags, int fd, ssize_t offset)
+{
+    mutex_lock(&mutex_mmap);
+    void* ret = box_mmap_locked(addr, length, prot, flags, fd, offset);
     mutex_unlock(&mutex_mmap);
     return ret;
 }

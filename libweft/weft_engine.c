@@ -36,6 +36,7 @@
 #include "elfloader.h"
 #include "library.h"
 #include "librarian.h"
+#include "librarian/library_private.h"
 #include "pathcoll.h"
 #include "fileutils.h"
 #include "bridge.h"
@@ -69,6 +70,10 @@ void weft_box64_set_exit_policy(int policy);
 int weft_box64_get_exit_policy(void);
 void weft_thread_context_begin(box64context_t* context, uint64_t generation);
 void weft_thread_context_end(box64context_t* context, uint64_t generation);
+void weft_thread_cleanup_others(box64context_t* context, uint64_t generation);
+void weft_thread_wait_quiescent(box64context_t* context, uint64_t generation,
+                                int wait_pending_cleanup, int timeout_ms);
+void CallThreadCleanupForElf(x64emu_t* emu, elfheader_t* h);
 int weft_thread_emu_matches(x64emu_t* emu, box64context_t* context,
                             uint64_t generation);
 extern __thread int weft_plt_unresolved_abort;
@@ -764,15 +769,25 @@ void weft_engine_cleanup(weft_engine* e)
         x64emu_t* emu = thread_get_emu_no_create();
         if (!emu && thread_emu_ready())
             emu = thread_get_emu();
+        /* Finish all guest TLS destructors while DSO mappings are still
+         * present: current thread first, then every other live thread's
+         * detached emu (quiesced before closing libraries). */
+        if (emu)
+            CallThreadCleanup(emu);
+        weft_thread_cleanup_others(my_context, e->generation);
         if (emu)
             CallAllCleanup(emu);
+        /* Drain any destructor registered while atexit callbacks ran, still
+         * before any DSO mapping is closed. */
+        if (emu)
+            CallThreadCleanup(emu);
         e->context = NULL;
         closeAllDLOpened();
-        /* Detach every other live host thread's emulator from the context
-         * being freed before the context disappears. */
+        /* Clear active-generation routing and detach any remaining nodes.
+         * Guest code/cleanup must not run after closeAllDLOpened(). */
         weft_thread_context_end(my_context, e->generation);
         if (thread_emu_ready())
-            thread_set_emu(NULL);  // CallThreadCleanup + FreeX64Emu + clear TLS
+            thread_set_emu(NULL);  // TLS cleanup is already done; free emu/TLS
         weft_fini_env_files();
 #ifndef STATICBUILD
         guest_alloc_fini();
@@ -886,6 +901,21 @@ int weft_engine_dlclose(weft_engine* e, void* handle)
         weft_set_error("weft_engine_dlclose(handle=%p): no emulator context for current thread",
                        handle);
         return WEFT_ERR_NOT_INIT;
+    }
+    /* Other threads must finish guest execution and run their own TLS
+     * destructors before this DSO can be unmapped. */
+    weft_thread_wait_quiescent(my_context, e->generation, 1, 2000);
+    /* Finish current-thread TLS destructors owned by this guest ELF before
+     * dlclose unmaps it (public weft_unload loader teardown calls this path;
+     * weft_engine_cleanup later drains remaining TLS/atexit lists). */
+    {
+        linkmap_t* lm = NULL;
+        if (my_dlinfo(emu, handle, RTLD_DI_LINKMAP, &lm) == 0 &&
+            lm != NULL && lm->l_lib != NULL) {
+            elfheader_t* elf = GetElf(lm->l_lib);
+            if (elf != NULL)
+                CallThreadCleanupForElf(emu, elf);
+        }
     }
     pthread_mutex_lock(&e->op_lock);
     int ret = my_dlclose(emu, handle);

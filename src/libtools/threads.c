@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <errno.h>
+#include <limits.h>
 #include <setjmp.h>
 
 #include "x64_signals.h"
@@ -200,15 +201,23 @@ void weft_thread_reset_after_fork(void)
 #endif
 }
 
+/* Supported guest-visible pthread stack size ceiling (aligned with the
+ * runtime guest_stack_size upper bound). Kept well below INT_MAX because
+ * x64emu_t stores size_stack as int. */
+#define WEFT_PTHREAD_STACK_MAX ((size_t)1024u * 1024u * 1024u)
+
 static void* weft_alloc_guarded_stack(size_t requested, int is32bits, size_t* out_total)
 {
     size_t page = box64_pagesize ? box64_pagesize : 4096;
-    if (requested == 0 || requested > SIZE_MAX - (page - 1u))
+    if (requested == 0 || requested > WEFT_PTHREAD_STACK_MAX ||
+        requested > SIZE_MAX - (page - 1u))
         return MAP_FAILED;
     size_t usable = (requested + page - 1u) & ~(page - 1u);
     if (!usable || usable > SIZE_MAX - page)
         return MAP_FAILED;
     size_t total = usable + page;
+    if (total > (size_t)INT_MAX)
+        return MAP_FAILED;
     void* base;
     if (is32bits)
         base = mmap(NULL, total, PROT_READ | PROT_WRITE,
@@ -357,7 +366,8 @@ void weft_thread_context_begin(box64context_t* context, uint64_t generation)
 
 static void weft_thread_detach_nodes(box64context_t* context,
                                      uint64_t generation,
-                                     emuthread_t* skip_et)
+                                     emuthread_t* skip_et,
+                                     int run_guest_cleanup)
 {
     for (;;) {
         weft_thread_node_t** link;
@@ -386,7 +396,11 @@ static void weft_thread_detach_nodes(box64context_t* context,
         if (!node)
             break;
         if (emu) {
-            if (emu->cleanups) {
+            /* Run this thread's guest TLS destructors while DSO mappings are
+             * still present when the caller is quiescing before dlclose. */
+            if (run_guest_cleanup)
+                CallThreadCleanup(emu);
+            else if (emu->cleanups) {
                 box_free(emu->cleanups);
                 emu->cleanups = NULL;
                 emu->clean_sz = 0;
@@ -400,6 +414,17 @@ static void weft_thread_detach_nodes(box64context_t* context,
     }
 }
 
+/* Quiesce/cleanup every other live host thread's emu while my_context and its
+ * DSO mappings are still valid. The current thread's emu is skipped so the
+ * caller can run its own TLS cleanup/all-cleanup with a valid emu. */
+void weft_thread_cleanup_others(box64context_t* context, uint64_t generation)
+{
+    emuthread_t* current = NULL;
+    if (thread_key_ready)
+        current = (emuthread_t*)pthread_getspecific(thread_key);
+    weft_thread_detach_nodes(context, generation, current, 1);
+}
+
 void weft_thread_context_end(box64context_t* context, uint64_t generation)
 {
     emuthread_t* current = NULL;
@@ -409,7 +434,9 @@ void weft_thread_context_end(box64context_t* context, uint64_t generation)
     pthread_mutex_unlock(&g_thread_reg_lock);
     if (thread_key_ready)
         current = (emuthread_t*)pthread_getspecific(thread_key);
-    weft_thread_detach_nodes(context, generation, current);
+    /* Engine cleanup already ran guest TLS cleanup before closing DSOs; do
+     * not execute detached guest code after dlclose from this path. */
+    weft_thread_detach_nodes(context, generation, current, 0);
 }
 
 void emuthread_destroy(void* p)
@@ -665,6 +692,9 @@ EXPORT int my_pthread_attr_getstack(x64emu_t* emu, void* attr, void** stackaddr,
 
 EXPORT int my_pthread_attr_setstack(x64emu_t* emu, void* attr, void* stackaddr, size_t stacksize)
 {
+	(void)emu;
+	if(stacksize > WEFT_PTHREAD_STACK_MAX)
+		return EINVAL;
 	AddStackSize((uintptr_t)attr, stackaddr, stacksize);
 	//Don't call actual setstack...
 	//return pthread_attr_setstack(attr, stackaddr, stacksize);
@@ -677,6 +707,8 @@ EXPORT int my_pthread_attr_setstack(x64emu_t* emu, void* attr, void* stackaddr, 
 EXPORT int my_pthread_attr_setstacksize(x64emu_t* emu, void* attr, size_t stacksize)
 {
 	(void)emu;
+	if(stacksize > WEFT_PTHREAD_STACK_MAX)
+		return EINVAL;
 	//aarch64 have an PTHREAD_STACK_MIN of 131072 instead of 16384 on x86_64!
 	if(stacksize<(size_t)PTHREAD_STACK_MIN)
 		stacksize = PTHREAD_STACK_MIN;
@@ -904,25 +936,34 @@ EXPORT int my_pthread_setattr_default_np(x64emu_t* emu, pthread_attr_t* attr)
 
 EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_routine, void* arg)
 {
-	int stacksize = 2*1024*1024;	//default stack size is 2Mo
-	if(my_context && my_context->no_main_elf && my_context->stacksz)
-		stacksize = (int)my_context->stacksz;
+	size_t stacksize = 2*1024*1024;	//default stack size is 2Mo
+	if(my_context && my_context->no_main_elf && my_context->stacksz) {
+		if(my_context->stacksz > WEFT_PTHREAD_STACK_MAX)
+			return EINVAL;
+		stacksize = (size_t)my_context->stacksz;
+	}
 	void* attr_stack;
 	size_t attr_stacksize;
 	int own;
 	void* stack = MAP_FAILED;
-	int emu_stacksize = stacksize;
+	size_t emu_stacksize = stacksize;
 
 	if(attr) {
-		size_t stsize;
+		size_t stsize = 0;
 		PTHREAD_ATTR_ALIGN(attr);
 		if(pthread_attr_getstacksize(PTHREAD_ATTR(attr), &stsize)==0) {
-			stacksize = stsize;
-			emu_stacksize = stacksize;
+			if(stsize > WEFT_PTHREAD_STACK_MAX)
+				return EINVAL;
+			if(stsize) {
+				stacksize = stsize;
+				emu_stacksize = stacksize;
+			}
 		}
 	}
 	if(GetStackSize((uintptr_t)attr, &attr_stack, &attr_stacksize))
 	{
+		if(attr_stacksize == 0 || attr_stacksize > WEFT_PTHREAD_STACK_MAX)
+			return EINVAL;
 		stack = attr_stack;
 		emu_stacksize = attr_stacksize;
 		own = 0;
@@ -933,9 +974,16 @@ EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_rou
 			emu_stacksize = total;
 		own = 1;
 	}
+	if(emu_stacksize > (size_t)INT_MAX) {
+		if(own && stack!=MAP_FAILED) {
+			munmap(stack, emu_stacksize);
+			freeProtection((uintptr_t)stack, emu_stacksize);
+		}
+		return EINVAL;
+	}
 
 	emuthread_t *et = (emuthread_t*)box_calloc(1, sizeof(emuthread_t));
-    x64emu_t *emuthread = (stack!=MAP_FAILED) ? NewX64Emu(my_context, (uintptr_t)start_routine, (uintptr_t)stack, emu_stacksize, own) : NULL;
+    x64emu_t *emuthread = (stack!=MAP_FAILED) ? NewX64Emu(my_context, (uintptr_t)start_routine, (uintptr_t)stack, (int)emu_stacksize, own) : NULL;
 	if(!emuthread) {
 		if(own && stack!=MAP_FAILED) {
 			munmap(stack, emu_stacksize);
@@ -976,6 +1024,11 @@ EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_rou
 
 void* my_prepare_thread(x64emu_t *emu, void* f, void* arg, int ssize, void** pet)
 {
+	if(ssize < 0 || (ssize > 0 && (size_t)ssize > WEFT_PTHREAD_STACK_MAX)) {
+		*pet = NULL;
+		errno = EINVAL;
+		return NULL;
+	}
 	size_t stacksize = (ssize)?(size_t)ssize:(size_t)(2*1024*1024);	//default stack size is 2Mo
 	if(!ssize && my_context && my_context->no_main_elf && my_context->stacksz)
 		stacksize = my_context->stacksz;
@@ -1819,7 +1872,7 @@ void fini_pthread_helper(box64context_t* context)
 	g_thread_active_context = NULL;
 	g_thread_active_generation = 0;
 	pthread_mutex_unlock(&g_thread_reg_lock);
-	weft_thread_detach_nodes(context, 0, NULL);
+	weft_thread_detach_nodes(context, 0, NULL, 0);
 	if(thread_key_ready) {
 		pthread_key_t key = thread_key;
 		thread_key_ready = 0;

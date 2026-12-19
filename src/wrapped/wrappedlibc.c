@@ -4392,6 +4392,7 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
     uint32_t first_edge_prot = 0;
     uint32_t last_edge_prot = 0;
 
+    lockMmapMutex();
     // For Wine: a guest MAP_FIXED mapping may only partially cover its first or last host page.
     // replace all complete host pages normally, but preserve unrelated guest pages at the edges.
     // the edge host pages retain the union of their old and new protections because the kernel cannot protect
@@ -4434,7 +4435,7 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
         }
 
         if(!failed && full_start < full_end &&
-           box_mmap((void*)full_start, full_end - full_start, prot, flags, fd, offset) == MAP_FAILED) {
+           box_mmap_locked((void*)full_start, full_end - full_start, prot, flags, fd, offset) == MAP_FAILED) {
             failed = 1;
             saved_errno = errno;
         }
@@ -4501,7 +4502,7 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
             ret = addr;
         e = errno;
     } else {
-        ret = box_mmap(addr, length, prot, flags, fd, offset);
+        ret = box_mmap_locked(addr, length, prot, flags, fd, offset);
         e = errno;
     }
     if(emu && box64_is32bits && ret!=MAP_FAILED && ((ret>(void*)0xc0000000) || (ret+length>(void*)0xc0000000))) {
@@ -4589,6 +4590,7 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
         if(addr && ret!=addr)
             e = EEXIST;
     }
+    unlockMmapMutex();
     errno = e;  // preserve errno
     return ret;
 }
@@ -4715,6 +4717,7 @@ EXPORT int my_munmap(x64emu_t* emu, void* addr, size_t length)
         }
     }
 
+    lockMmapMutex();
     int ret = unmap_length ? box_munmap((void*)unmap_start, unmap_length) : 0;
     int e = errno;
     #ifdef DYNAREC
@@ -4744,6 +4747,7 @@ EXPORT int my_munmap(x64emu_t* emu, void* addr, size_t length)
             freeGuestProtection(start, length);
         RemoveMapping((uintptr_t)addr, length);
     }
+    unlockMmapMutex();
     errno = e;  // preseve errno
     return ret;
 }
@@ -4770,22 +4774,31 @@ EXPORT int my_mprotect(x64emu_t* emu, void *addr, unsigned long len, int prot)
     if(prot&PROT_WRITE)
         prot|=PROT_READ;    // PROT_READ is implicit with PROT_WRITE on x86_64
     uintptr_t start = (uintptr_t)addr;
+    if(box64_pagesize != X86_PAGE_SIZE) {
+        if(start & (X86_PAGE_SIZE - 1)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if(!len) return 0;
+    }
+    uintptr_t end = 0;
+    uintptr_t host_start = 0;
+    uintptr_t host_end = 0;
+    if(box64_pagesize != X86_PAGE_SIZE) {
+        end = (start + len + X86_PAGE_SIZE - 1) & ~(X86_PAGE_SIZE - 1);
+        host_start = ALIGN_DOWN(start);
+        host_end = ALIGN(end);
+    }
+    lockMmapMutex();
     if(box64_pagesize == X86_PAGE_SIZE) {
         int ret = mprotect(addr, len, prot);
         if(!ret && len) {
             updateProtection(start, len, prot);
             setGuestProtection(start, len, prot, 0);
         }
+        unlockMmapMutex();
         return ret;
     }
-    if(start & (X86_PAGE_SIZE - 1)) {
-        errno = EINVAL;
-        return -1;
-    }
-    if(!len) return 0;
-    uintptr_t end = (start + len + X86_PAGE_SIZE - 1) & ~(X86_PAGE_SIZE - 1);
-    uintptr_t host_start = ALIGN_DOWN(start);
-    uintptr_t host_end = ALIGN(end);
 
     if(host_end - host_start == box64_pagesize && (start != host_start || end != host_end)) {
         int host_prot = prot | (getProtection(host_start) & ~PROT_CUSTOM);
@@ -4794,13 +4807,17 @@ EXPORT int my_mprotect(x64emu_t* emu, void *addr, unsigned long len, int prot)
             updateProtection(host_start, box64_pagesize, host_prot);
             setGuestProtection(start, end - start, prot, 0);
         }
+        unlockMmapMutex();
         return ret;
     }
 
     if(start != host_start) {
         int host_prot = prot | (getProtection(host_start) & ~PROT_CUSTOM);
         int ret = mprotect((void*)host_start, box64_pagesize, host_prot);
-        if(ret) return -1;
+        if(ret) {
+            unlockMmapMutex();
+            return -1;
+        }
         updateProtection(host_start, box64_pagesize, host_prot);
         host_start += box64_pagesize;
     }
@@ -4808,11 +4825,15 @@ EXPORT int my_mprotect(x64emu_t* emu, void *addr, unsigned long len, int prot)
         host_end -= box64_pagesize;
         int host_prot = prot | (getProtection(host_end) & ~PROT_CUSTOM);
         int ret = mprotect((void*)host_end, box64_pagesize, host_prot);
-        if(ret) return -1;
+        if(ret) {
+            unlockMmapMutex();
+            return -1;
+        }
         updateProtection(host_end, box64_pagesize, host_prot);
     }
     if(host_start == host_end) {
         setGuestProtection(start, end - start, prot, 0);
+        unlockMmapMutex();
         return 0;
     }
     int ret = mprotect((void*)host_start, host_end - host_start, prot);
@@ -4820,45 +4841,231 @@ EXPORT int my_mprotect(x64emu_t* emu, void *addr, unsigned long len, int prot)
         updateProtection(host_start, host_end - host_start, prot);
         setGuestProtection(start, end - start, prot, 0);
     }
+    unlockMmapMutex();
+    return ret;
+}
+
+static int weft_madvise_advice_supported(int advice)
+{
+    switch(advice) {
+#ifdef MADV_NORMAL
+        case MADV_NORMAL:
+#endif
+#ifdef MADV_RANDOM
+        case MADV_RANDOM:
+#endif
+#ifdef MADV_SEQUENTIAL
+        case MADV_SEQUENTIAL:
+#endif
+#ifdef MADV_WILLNEED
+        case MADV_WILLNEED:
+#endif
+#ifdef MADV_DONTNEED
+        case MADV_DONTNEED:
+#endif
+#ifdef MADV_DONTNEED_LOCKED
+        case MADV_DONTNEED_LOCKED:
+#endif
+#ifdef MADV_FREE
+        case MADV_FREE:
+#endif
+#ifdef MADV_REMOVE
+        case MADV_REMOVE:
+#endif
+#ifdef MADV_HWPOISON
+        case MADV_HWPOISON:
+#endif
+#ifdef MADV_SOFT_OFFLINE
+        case MADV_SOFT_OFFLINE:
+#endif
+#ifdef MADV_DONTFORK
+        case MADV_DONTFORK:
+#endif
+#ifdef MADV_DOFORK
+        case MADV_DOFORK:
+#endif
+#ifdef MADV_MERGEABLE
+        case MADV_MERGEABLE:
+#endif
+#ifdef MADV_UNMERGEABLE
+        case MADV_UNMERGEABLE:
+#endif
+#ifdef MADV_HUGEPAGE
+        case MADV_HUGEPAGE:
+#endif
+#ifdef MADV_NOHUGEPAGE
+        case MADV_NOHUGEPAGE:
+#endif
+#ifdef MADV_DONTDUMP
+        case MADV_DONTDUMP:
+#endif
+#ifdef MADV_DODUMP
+        case MADV_DODUMP:
+#endif
+#ifdef MADV_WIPEONFORK
+        case MADV_WIPEONFORK:
+#endif
+#ifdef MADV_KEEPONFORK
+        case MADV_KEEPONFORK:
+#endif
+#ifdef MADV_COLD
+        case MADV_COLD:
+#endif
+#ifdef MADV_PAGEOUT
+        case MADV_PAGEOUT:
+#endif
+#ifdef MADV_POPULATE_READ
+        case MADV_POPULATE_READ:
+#endif
+#ifdef MADV_POPULATE_WRITE
+        case MADV_POPULATE_WRITE:
+#endif
+#ifdef MADV_COLLAPSE
+        case MADV_COLLAPSE:
+#endif
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+#define WEFT_VMA_SHARED       1
+#define WEFT_VMA_PRIVATE_ANON 2
+#define WEFT_VMA_WRITABLE     4
+
+static int weft_lookup_guest_vma(uintptr_t page, int* out_flags)
+{
+    FILE* f = fopen("/proc/self/maps", "r");
+    char line[512];
+    if(!f)
+        return 0;
+    while(fgets(line, sizeof(line), f)) {
+        unsigned long long s = 0, e = 0, off = 0, inode = 0;
+        char perms[8] = {0}, dev[16] = {0};
+        int pos = 0;
+        if(sscanf(line, "%llx-%llx %7s %llx %15s %llu %n",
+                  &s, &e, perms, &off, dev, &inode, &pos) < 6)
+            continue;
+        if(page < (uintptr_t)s || page >= (uintptr_t)e)
+            continue;
+        const char* path = line + pos;
+        while(*path == ' ' || *path == '\t')
+            ++path;
+        size_t len = strlen(path);
+        while(len && (path[len - 1] == '\n' || path[len - 1] == '\r' ||
+                      path[len - 1] == ' ' || path[len - 1] == '\t'))
+            --len;
+        int flags = 0;
+        if(perms[0]) {
+            if(perms[3] == 's')
+                flags |= WEFT_VMA_SHARED;
+            else if(perms[3] == 'p' && len == 0)
+                flags |= WEFT_VMA_PRIVATE_ANON;
+        }
+        if(perms[0] && perms[1] == 'w')
+            flags |= WEFT_VMA_WRITABLE;
+        if(out_flags)
+            *out_flags = flags;
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    return 0;
+}
+
+/* Shared validation and execution for madvise-style calls. Returns 0 on
+ * success or a positive errno value. Host/MEM_* regions are rejected before
+ * any host madvise/memset can touch them. */
+static int weft_guest_madvise(void* addr, size_t length, int advice)
+{
+    uintptr_t start = (uintptr_t)addr;
+    uintptr_t raw_end, end;
+
+    if(start & (X86_PAGE_SIZE - 1))
+        return EINVAL;
+    if(!weft_madvise_advice_supported(advice))
+        return EINVAL;
+    if(!length)
+        return 0;
+    if(length > (size_t)(UINTPTR_MAX - start))
+        return EINVAL;
+    raw_end = start + length;
+    if(raw_end > UINTPTR_MAX - (X86_PAGE_SIZE - 1))
+        return EINVAL;
+    end = (raw_end + X86_PAGE_SIZE - 1) & ~(uintptr_t)(X86_PAGE_SIZE - 1);
+    if(!guestmem_guest_memory_allowed(start, length))
+        return EPERM;
+
+    int is_dontneed = (advice == MADV_DONTNEED);
+#ifdef MADV_DONTNEED_LOCKED
+    if(advice == MADV_DONTNEED_LOCKED)
+        is_dontneed = 1;
+#endif
+    if(!is_dontneed) {
+        uintptr_t host_start = ALIGN_DOWN(start);
+        uintptr_t host_end = ALIGN(end);
+        if(host_end < host_start)
+            return EINVAL;
+        if(madvise((void*)host_start, host_end - host_start, advice) != 0)
+            return errno ? errno : EINVAL;
+        return 0;
+    }
+
+    if(box64_pagesize == X86_PAGE_SIZE) {
+        if(madvise(addr, end - start, advice) != 0)
+            return errno ? errno : EINVAL;
+        return 0;
+    }
+
+    /* Host pages are larger than guest pages: never discard/zero a whole
+     * host page. Validate every guest 4K page first; only confirmed guest
+     * private writable anonymous pages may be cleared. Shared guest mappings
+     * keep native DONTNEED semantics (contents are not cleared), while
+     * file/ELF/read-only/untracked pages are rejected without changes. */
+    lockMmapMutex();
+    int ret = 0;
+    for(uintptr_t page = start; page < end; page += X86_PAGE_SIZE) {
+        uint32_t gprot = 0;
+        int flags = 0;
+        if(!guestmem_guest_page_dontneed_prot(page, &gprot) ||
+           IsAddrElfOrFileMapped(page) ||
+           !weft_lookup_guest_vma(page, &flags)) {
+            ret = EPERM;
+            break;
+        }
+        if(flags & WEFT_VMA_SHARED)
+            continue;
+        if(!(gprot & PROT_WRITE) ||
+           !(flags & WEFT_VMA_PRIVATE_ANON) ||
+           !(flags & WEFT_VMA_WRITABLE)) {
+            ret = EPERM;
+            break;
+        }
+    }
+    if(!ret) {
+        for(uintptr_t page = start; page < end; page += X86_PAGE_SIZE) {
+            int flags = 0;
+            if(!weft_lookup_guest_vma(page, &flags)) {
+                ret = EPERM;
+                break;
+            }
+            if(flags & WEFT_VMA_SHARED)
+                continue;
+            memset((void*)page, 0, X86_PAGE_SIZE);
+        }
+    }
+    unlockMmapMutex();
     return ret;
 }
 
 EXPORT int my_madvise(x64emu_t* emu, void* addr, size_t length, int advice)
 {
     (void)emu;
-    uintptr_t start = (uintptr_t)addr;
-    if(start & (X86_PAGE_SIZE - 1)) {
-        errno = EINVAL;
+    int ret = weft_guest_madvise(addr, length, advice);
+    if(ret) {
+        errno = ret;
         return -1;
     }
-    if(!length) return 0;
-    if (length > (UINTPTR_MAX - start - (X86_PAGE_SIZE - 1))) {
-        errno = EINVAL;
-        return -1;
-    }
-    uintptr_t end = (start + length + X86_PAGE_SIZE - 1) & ~(X86_PAGE_SIZE - 1);
-
-    if(advice != MADV_DONTNEED) {
-        uintptr_t host_start = ALIGN_DOWN(start);
-        uintptr_t host_end = ALIGN(end);
-        return madvise((void*)host_start, host_end - host_start, advice);
-    }
-
-    if(box64_pagesize == X86_PAGE_SIZE) return madvise(addr, end - start, advice);
-
-    if(!(start & (box64_pagesize - 1)) && !(end & (box64_pagesize - 1)))
-        return madvise(addr, end - start, advice);
-
-    if(!memExist(start) || !memExist(end - 1)) {
-        errno = ENOMEM;
-        return -1;
-    }
-
-    if(IsAddrElfOrFileMapped(start) || IsAddrElfOrFileMapped(end - 1)) return 0;
-
-    if(!(getProtection(start) & PROT_WRITE) || !(getProtection(end - 1) & PROT_WRITE)) return 0;
-
-    memset((void*)start, 0, end - start);
     return 0;
 }
 
@@ -4867,8 +5074,16 @@ EXPORT int my___madvise(x64emu_t* emu, void* addr, size_t length, int advice) __
 EXPORT int my_posix_madvise(x64emu_t* emu, void* addr, size_t length, int advice)
 {
     (void)emu;
-    if(advice == POSIX_MADV_DONTNEED) return 0;
-    return posix_madvise(addr, length, advice);
+    int madv_advice;
+    switch(advice) {
+        case POSIX_MADV_NORMAL: madv_advice = MADV_NORMAL; break;
+        case POSIX_MADV_RANDOM: madv_advice = MADV_RANDOM; break;
+        case POSIX_MADV_SEQUENTIAL: madv_advice = MADV_SEQUENTIAL; break;
+        case POSIX_MADV_WILLNEED: madv_advice = MADV_WILLNEED; break;
+        case POSIX_MADV_DONTNEED: madv_advice = MADV_DONTNEED; break;
+        default: return EINVAL;
+    }
+    return weft_guest_madvise(addr, length, madv_advice);
 }
 
 typedef struct mallinfo (*mallinfo_fnc)(void);

@@ -148,6 +148,11 @@ int memExist(uintptr_t addr);
 /* Embedded Weft guest-memory boundary helpers (task 6.4b). */
 int guestmem_guest_mmap_fixed_allowed(uintptr_t addr, size_t len);
 int guestmem_guest_memory_allowed(uintptr_t addr, size_t len);
+int guestmem_guest_page_owned(uintptr_t addr);
+/* Returns 1 for a guest-owned mmap/brk page (MEM_MMAP or MEM_GUEST_FLAG)
+ * whose logical guest-page protection is tracked, storing that protection
+ * (PROT_* without box64 custom bits) in *out_prot. Returns 0 otherwise. */
+int guestmem_guest_page_dontneed_prot(uintptr_t addr, uint32_t* out_prot);
 
 int guest_brk_is_active(void);
 int guest_brk_set(uintptr_t addr, uintptr_t* ret);
@@ -200,6 +205,9 @@ int checkInHotPage(uintptr_t addr);
 
 // this will simulate an x86_64 version of the function (no tracking will done, but tracking will be used)
 void* box_mmap(void* addr, size_t length, int prot, int flags, int fd, ssize_t offset);
+/* Same as box_mmap, but caller must already hold mutex_mmap (via
+ * lockMmapMutex()) so mapping and protection-tree updates are serialized. */
+void* box_mmap_locked(void* addr, size_t length, int prot, int flags, int fd, ssize_t offset);
 // this will simulate an x86_64 version of the function (no tracking will done)
 int box_munmap(void* addr, size_t length);
 

@@ -16,16 +16,32 @@ typedef struct cleanup_s {
     void*       a;
 } cleanup_t;
 
+/* Protects every cleanup list mutation/pop: per-ELF h->cleanups,
+ * context-wide my_context->cleanups, quick_cleanups and per-emu thread
+ * cleanups. Callbacks are always executed after releasing this mutex. */
 static pthread_mutex_t cleanup_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t cleanup_atfork_once = PTHREAD_ONCE_INIT;
-static _Atomic int cleanup_gate = 0;
+
+/* Process-level gate for CallAllCleanup: only one thread executes process
+ * cleanup at a time; concurrent callers wait for completion and then return
+ * (single execution, never truncate in-progress cleanup, no duplicate drain).
+ * cleanup_gate_owned is per-thread so a cleanup callback re-entering
+ * CallAllCleanup/__cxa_finalize(NULL) returns immediately instead of waiting
+ * on itself. */
+static pthread_mutex_t cleanup_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cleanup_gate_cond = PTHREAD_COND_INITIALIZER;
+static int cleanup_gate_busy = 0;
+static _Thread_local int cleanup_gate_owned = 0;
 
 static void atfork_child_cleanup(void)
 {
-    /* The child is single-threaded; reset the cleanup lock/gate that another
+    /* The child is single-threaded; reset the cleanup locks/gate that another
      * thread may have held at the fork point so __cxa_finalize cannot hang. */
     pthread_mutex_init(&cleanup_mutex, NULL);
-    atomic_store_explicit(&cleanup_gate, 0, memory_order_release);
+    pthread_mutex_init(&cleanup_gate_mutex, NULL);
+    pthread_cond_init(&cleanup_gate_cond, NULL);
+    cleanup_gate_busy = 0;
+    cleanup_gate_owned = 0;
 }
 
 static void cleanup_register_atfork_once(void)
@@ -38,93 +54,162 @@ void weft_cleanup_register_atfork(void)
     (void)pthread_once(&cleanup_atfork_once, cleanup_register_atfork_once);
 }
 
+static int cleanup_array_push(cleanup_t** list, int* size, int* cap,
+                              void* f, int arg, void* a)
+{
+    if (*size == *cap) {
+        int new_cap = *cap + 32;
+        cleanup_t* grown = (cleanup_t*)box_realloc(*list,
+                                                   sizeof(cleanup_t) * new_cap);
+        if (!grown)
+            return 0;
+        *list = grown;
+        *cap = new_cap;
+    }
+    (*list)[*size].arg = arg;
+    (*list)[*size].a = a;
+    (*list)[*size].f = f;
+    (*size)++;
+    return 1;
+}
+
 void AddCleanup(x64emu_t *emu, void *p)
 {
     (void)emu;
     weft_cleanup_register_atfork();
 
     pthread_mutex_lock(&cleanup_mutex);
-    if(my_context->clean_sz == my_context->clean_cap) {
-        my_context->clean_cap += 32;
-        my_context->cleanups = (cleanup_t*)box_realloc(my_context->cleanups, sizeof(cleanup_t)*my_context->clean_cap);
-    }
-    my_context->cleanups[my_context->clean_sz].arg = 0;
-    my_context->cleanups[my_context->clean_sz].a = NULL;
-    my_context->cleanups[my_context->clean_sz++].f = p;
+    if (my_context)
+        (void)cleanup_array_push(&my_context->cleanups,
+                                 &my_context->clean_sz,
+                                 &my_context->clean_cap, p, 0, NULL);
     pthread_mutex_unlock(&cleanup_mutex);
 }
 
 void AddCleanup1Arg(x64emu_t *emu, void *p, void* a, elfheader_t* h)
 {
+    int use_global;
     (void)emu;
     weft_cleanup_register_atfork();
     if (!h)
         h = my_context->elfs ? my_context->elfs[0] : NULL;
 
-    if (!h) {
-        // no main executable (libbox64/weft mode): use the context-wide cleanup list
-        pthread_mutex_lock(&cleanup_mutex);
-        if (my_context->clean_sz == my_context->clean_cap) {
-            my_context->clean_cap += 32;
-            my_context->cleanups = (cleanup_t*)box_realloc(my_context->cleanups, sizeof(cleanup_t) * my_context->clean_cap);
-        }
-        my_context->cleanups[my_context->clean_sz].arg = 1;
-        my_context->cleanups[my_context->clean_sz].a = a;
-        my_context->cleanups[my_context->clean_sz++].f = p;
-        pthread_mutex_unlock(&cleanup_mutex);
-        return;
-    }
-
+    use_global = (h == NULL);
     pthread_mutex_lock(&cleanup_mutex);
-    if(h->clean_sz == h->clean_cap) {
-        h->clean_cap += 32;
-        h->cleanups = (cleanup_t*)box_realloc(h->cleanups, sizeof(cleanup_t)*h->clean_cap);
+    if (use_global) {
+        // no main executable (libbox64/weft mode): use the context-wide cleanup list
+        if (my_context)
+            (void)cleanup_array_push(&my_context->cleanups,
+                                     &my_context->clean_sz,
+                                     &my_context->clean_cap, p, 1, a);
+    } else {
+        (void)cleanup_array_push(&h->cleanups, &h->clean_sz, &h->clean_cap,
+                                 p, 1, a);
     }
-    h->cleanups[h->clean_sz].arg = 1;
-    h->cleanups[h->clean_sz].a = a;
-    h->cleanups[h->clean_sz++].f = p;
     pthread_mutex_unlock(&cleanup_mutex);
 }
 
 void AddQuickCleanup(x64emu_t *emu, void *p)
 {
     (void)emu;
-
-    if(my_context->quick_clean_sz == my_context->quick_clean_cap) {
-        my_context->quick_clean_cap += 32;
-        my_context->quick_cleanups = (cleanup_t*)box_realloc(my_context->quick_cleanups, sizeof(cleanup_t) * my_context->quick_clean_cap);
-    }
-    my_context->quick_cleanups[my_context->quick_clean_sz].arg = 0;
-    my_context->quick_cleanups[my_context->quick_clean_sz].a = NULL;
-    my_context->quick_cleanups[my_context->quick_clean_sz++].f = p;
+    pthread_mutex_lock(&cleanup_mutex);
+    if (my_context)
+        (void)cleanup_array_push(&my_context->quick_cleanups,
+                                 &my_context->quick_clean_sz,
+                                 &my_context->quick_clean_cap, p, 0, NULL);
+    pthread_mutex_unlock(&cleanup_mutex);
 }
 
 void AddThreadCleanup(x64emu_t *emu, void *p, void* a)
 {
     if(!emu)
         return;
+    pthread_mutex_lock(&cleanup_mutex);
     if(emu->clean_sz == emu->clean_cap) {
-        emu->clean_cap += 8;
-        emu->cleanups = (cleanup_t*)box_realloc(emu->cleanups, sizeof(cleanup_t)*emu->clean_cap);
+        int new_cap = emu->clean_cap + 8;
+        cleanup_t* grown = (cleanup_t*)box_realloc(emu->cleanups,
+                                                   sizeof(cleanup_t) * new_cap);
+        if (!grown) {
+            pthread_mutex_unlock(&cleanup_mutex);
+            return;
+        }
+        emu->cleanups = grown;
+        emu->clean_cap = new_cap;
     }
     emu->cleanups[emu->clean_sz].arg = 1;
     emu->cleanups[emu->clean_sz].a = a;
     emu->cleanups[emu->clean_sz++].f = p;
+    pthread_mutex_unlock(&cleanup_mutex);
 }
 
 void CallThreadCleanup(x64emu_t *emu)
 {
-    if(!emu || !emu->cleanups)
+    if(!emu)
         return;
     printf_log(LOG_DEBUG, "Calling thread_local destructors registered functions\n");
-    while(emu->clean_sz) {
-        cleanup_t cleanup = emu->cleanups[--emu->clean_sz];
-        printf_log(LOG_DEBUG, "Call thread cleanup #%d (args:%d, arg:%p)\n", emu->clean_sz, cleanup.arg, cleanup.a);
+    for (;;) {
+        cleanup_t cleanup;
+        int have = 0;
+        int remaining = 0;
+        pthread_mutex_lock(&cleanup_mutex);
+        if(emu->cleanups && emu->clean_sz > 0) {
+            cleanup = emu->cleanups[--emu->clean_sz];
+            remaining = emu->clean_sz;
+            have = 1;
+        } else if (emu->cleanups && emu->clean_sz == 0) {
+            box_free(emu->cleanups);
+            emu->cleanups = NULL;
+            emu->clean_cap = 0;
+            pthread_mutex_unlock(&cleanup_mutex);
+            break;
+        }
+        pthread_mutex_unlock(&cleanup_mutex);
+        if (!have)
+            break;
+        printf_log(LOG_DEBUG, "Call thread cleanup #%d (args:%d, arg:%p)\n",
+                   remaining, cleanup.arg, cleanup.a);
         RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
     }
-    box_free(emu->cleanups);
-    emu->cleanups = NULL;
-    emu->clean_cap = 0;
+}
+
+/* Run only current-thread TLS destructors whose function address belongs to
+ * the guest ELF being unloaded, while that DSO is still mapped. Used by
+ * weft_engine_dlclose() during public weft_unload/loader teardown before
+ * dlclose unmaps the DSO. */
+void CallThreadCleanupForElf(x64emu_t *emu, elfheader_t *h)
+{
+    if (!emu || !h)
+        return;
+    for (;;) {
+        cleanup_t cleanup;
+        int found = 0;
+        pthread_mutex_lock(&cleanup_mutex);
+        if (emu->cleanups && emu->clean_sz > 0) {
+            for (int i = emu->clean_sz - 1; i >= 0; --i) {
+                if (IsAddressInElfSpace(h, (uintptr_t)emu->cleanups[i].f)) {
+                    cleanup = emu->cleanups[i];
+                    if (i != emu->clean_sz - 1) {
+                        memmove(&emu->cleanups[i], &emu->cleanups[i + 1],
+                                (size_t)(emu->clean_sz - i - 1) *
+                                    sizeof(cleanup_t));
+                    }
+                    emu->clean_sz--;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found && emu->clean_sz == 0 && emu->cleanups) {
+                box_free(emu->cleanups);
+                emu->cleanups = NULL;
+                emu->clean_cap = 0;
+            }
+        }
+        pthread_mutex_unlock(&cleanup_mutex);
+        if (!found)
+            break;
+        RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg,
+                           cleanup.a);
+    }
 }
 
 void CallCleanup(x64emu_t *emu, elfheader_t* h)
@@ -135,16 +220,23 @@ void CallCleanup(x64emu_t *emu, elfheader_t* h)
     for (;;) {
         cleanup_t cleanup;
         int have = 0;
+        int remaining = 0;
         pthread_mutex_lock(&cleanup_mutex);
-        if (h->clean_sz > 0) {
+        if (h->clean_sz > 0 && h->cleanups) {
             cleanup = h->cleanups[--h->clean_sz];
+            remaining = h->clean_sz;
             have = 1;
+            if (h->clean_sz == 0) {
+                box_free(h->cleanups);
+                h->cleanups = NULL;
+                h->clean_cap = 0;
+            }
         }
         pthread_mutex_unlock(&cleanup_mutex);
         if (!have)
             break;
         printf_log(LOG_DEBUG, "Call cleanup #%d (args:%d, arg:%p)\n",
-                   h->clean_sz, cleanup.arg, cleanup.a);
+                   remaining, cleanup.arg, cleanup.a);
         RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
     }
 }
@@ -153,44 +245,88 @@ void CallAllCleanup(x64emu_t *emu)
 {
     if (!my_context || !emu)
         return;
-    if (atomic_exchange_explicit(&cleanup_gate, 1, memory_order_acq_rel))
+
+    if (cleanup_gate_owned) {
+        /* Same-thread reentry from a cleanup callback (for example
+         * __cxa_finalize(NULL) inside an atexit handler): the outer drain
+         * owns the gate and has already popped/owns the active entries.
+         * Never wait on ourselves and never duplicate callbacks. */
         return;
+    }
+
+    pthread_mutex_lock(&cleanup_gate_mutex);
+    if (cleanup_gate_busy) {
+        /* Another thread owns process cleanup. Wait until its drain completes
+         * so callers such as a concurrent exit() cannot terminate the process
+         * early or run callbacks twice; cleanup was already done by the
+         * owner. */
+        while (cleanup_gate_busy)
+            pthread_cond_wait(&cleanup_gate_cond, &cleanup_gate_mutex);
+        pthread_mutex_unlock(&cleanup_gate_mutex);
+        return;
+    }
+    cleanup_gate_busy = 1;
+    cleanup_gate_owned = 1;
+    pthread_mutex_unlock(&cleanup_gate_mutex);
+
     // Run per-ELF cleanup lists (__cxa_atexit/atexit associated with a DSO)
     // in reverse load order, then the context-wide fallback list.
     for (int i = my_context->elfsize - 1; i >= 0; --i) {
         elfheader_t* h = my_context->elfs ? my_context->elfs[i] : NULL;
-        if (h && h->clean_sz > 0)
+        if (h)
             CallCleanup(emu, h);
     }
     printf_log(LOG_DEBUG, "Calling atexit registered functions\n");
     for (;;) {
         cleanup_t cleanup;
+        int have = 0;
+        int remaining = 0;
         pthread_mutex_lock(&cleanup_mutex);
-        if (my_context->clean_sz > 0) {
+        if (my_context->clean_sz > 0 && my_context->cleanups) {
             cleanup = my_context->cleanups[--my_context->clean_sz];
-            pthread_mutex_unlock(&cleanup_mutex);
-            printf_log(LOG_DEBUG, "Call cleanup #%d\n", my_context->clean_sz);
-            RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
-            continue;
+            remaining = my_context->clean_sz;
+            have = 1;
+        } else {
+            box_free(my_context->cleanups);
+            my_context->cleanups = NULL;
+            my_context->clean_sz = 0;
+            my_context->clean_cap = 0;
         }
-        box_free(my_context->cleanups);
-        my_context->cleanups = NULL;
-        my_context->clean_sz = 0;
-        my_context->clean_cap = 0;
         pthread_mutex_unlock(&cleanup_mutex);
-        break;
+        if (!have)
+            break;
+        printf_log(LOG_DEBUG, "Call cleanup #%d\n", remaining);
+        RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
     }
-    atomic_store_explicit(&cleanup_gate, 0, memory_order_release);
+
+    pthread_mutex_lock(&cleanup_gate_mutex);
+    cleanup_gate_owned = 0;
+    cleanup_gate_busy = 0;
+    pthread_cond_broadcast(&cleanup_gate_cond);
+    pthread_mutex_unlock(&cleanup_gate_mutex);
 }
 
 void CallQuickCleanup(x64emu_t *emu, int status)
 {
     printf_log(LOG_DEBUG, "Calling at_quick_exit registered functions\n");
-    while(my_context->quick_clean_sz) {
-        cleanup_t cleanup = my_context->quick_cleanups[--my_context->quick_clean_sz];
+    if (!my_context)
+        return;
+    for (;;) {
+        cleanup_t cleanup;
+        int have = 0;
+        pthread_mutex_lock(&cleanup_mutex);
+        if (my_context->quick_clean_sz > 0 && my_context->quick_cleanups) {
+            cleanup = my_context->quick_cleanups[--my_context->quick_clean_sz];
+            have = 1;
+        } else {
+            box_free(my_context->quick_cleanups);
+            my_context->quick_cleanups = NULL;
+            my_context->quick_clean_sz = 0;
+            my_context->quick_clean_cap = 0;
+        }
+        pthread_mutex_unlock(&cleanup_mutex);
+        if (!have)
+            break;
         RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, 2, NULL, status);
     }
-    box_free(my_context->quick_cleanups);
-    my_context->quick_cleanups = NULL;
-    my_context->quick_clean_cap = 0;
 }
