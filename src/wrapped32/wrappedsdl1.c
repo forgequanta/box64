@@ -423,7 +423,7 @@ EXPORT int32_t my32_SDL_ConvertAudio(x64emu_t* emu, void* a)
 //{
 //    return reverse_EvtFilterFct(my->SDL_GetEventFilter());
 //}
-void* my32_prepare_thread(x64emu_t *emu, void* f, void* arg, int ssize, void** pet);
+void* my32_prepare_thread(x64emu_t *emu, void* f, void* arg, size_t ssize, void** pet);
 EXPORT void *my32_SDL_CreateThread(x64emu_t* emu, void* cb, void* p)
 {
     void* et = NULL;

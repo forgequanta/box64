@@ -102,7 +102,11 @@ void cancel_deferred_signal_processing(x64emu_t* emu);
 void init_signal_helper(box64context_t* context);
 void fini_signal_helper(void);
 
-/* Embedded Weft engine signal coexistence (task 6.3b). */
+/* Embedded Weft engine signal coexistence: save/conditionally restore host
+ * dispositions, chain host handlers, and keep the chain fast path lock-free
+ * and allocation-free. Concurrent unload/signal delivery ordering belongs to
+ * the caller; box64 internal guest dispatch retains its documented async
+ * signal-safety boundaries. */
 void weft_signal_helper_configure(int embedded, int host_dispatch);
 int weft_signal_helper_is_embedded(void);
 int weft_signal_handle_guest_signal(int native_sig, siginfo_t* info, void* ucntx);

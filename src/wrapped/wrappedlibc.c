@@ -22,6 +22,7 @@ extern const char *const sys_siglist[] __asm__("__sys_siglist");
 #include <stdlib.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <limits.h>
 #include <string.h>
 #include <wchar.h>
 #include <dlfcn.h>
@@ -1265,6 +1266,179 @@ int my_cnd_broadcast(x64emu_t* emu, void* cond);
 int my_cnd_wait(x64emu_t* emu, void* cond, void* mutex);
 int my_cnd_timedwait(x64emu_t* emu, void* cond, void* mutex, void* abstime);
 
+/* Guest atfork table synchronization/helpers shared by wrappedlibc,
+ * wrappedlibpthread, x64int3 and library unload. The table itself lives in
+ * box64context_t; use my_context->mutex_tls as the lock so the registered
+ * box64context host-fork child handler also reinitializes it in the child. */
+int weft_atfork_add(void* prepare, void* parent, void* child, void* handle)
+{
+    if(!my_context)
+        return -1;
+    mutex_lock(&my_context->mutex_tls);
+    elfheader_t* owner = handle ? FindElfAddress(my_context, (uintptr_t)handle) : NULL;
+    if(!owner && prepare)
+        owner = FindElfAddress(my_context, (uintptr_t)prepare);
+    if(!owner && parent)
+        owner = FindElfAddress(my_context, (uintptr_t)parent);
+    if(!owner && child)
+        owner = FindElfAddress(my_context, (uintptr_t)child);
+    if(my_context->atfork_sz >= my_context->atfork_cap) {
+        if(my_context->atfork_cap > INT_MAX - 4) {
+            mutex_unlock(&my_context->mutex_tls);
+            return -1;
+        }
+        int newcap = my_context->atfork_cap + 4;
+        if((size_t)newcap > SIZE_MAX / sizeof(atfork_fnc_t)) {
+            mutex_unlock(&my_context->mutex_tls);
+            return -1;
+        }
+        atfork_fnc_t* table = (atfork_fnc_t*)box_realloc(
+            my_context->atforks, (size_t)newcap * sizeof(atfork_fnc_t));
+        if(!table) {
+            mutex_unlock(&my_context->mutex_tls);
+            return -1;
+        }
+        my_context->atforks = table;
+        my_context->atfork_cap = newcap;
+    }
+    int i = my_context->atfork_sz;
+    my_context->atforks[i].prepare = (uintptr_t)prepare;
+    my_context->atforks[i].parent = (uintptr_t)parent;
+    my_context->atforks[i].child = (uintptr_t)child;
+    my_context->atforks[i].handle = owner;
+    my_context->atfork_sz = i + 1;
+    mutex_unlock(&my_context->mutex_tls);
+    return 0;
+}
+
+void weft_atfork_remove_owner(void* owner)
+{
+    if(!my_context || !owner)
+        return;
+    mutex_lock(&my_context->mutex_tls);
+    int dst = 0;
+    for(int i = 0; i < my_context->atfork_sz; ++i) {
+        if(my_context->atforks[i].handle == owner)
+            continue;
+        if(dst != i)
+            my_context->atforks[dst] = my_context->atforks[i];
+        ++dst;
+    }
+    my_context->atfork_sz = dst;
+    mutex_unlock(&my_context->mutex_tls);
+}
+
+int weft_atfork_snapshot_take(atfork_fnc_t** out_entries, int* out_count)
+{
+    if(out_entries)
+        *out_entries = NULL;
+    if(out_count)
+        *out_count = 0;
+    if(!my_context)
+        return 1;
+    atfork_fnc_t* copy = NULL;
+    int count = 0;
+    mutex_lock(&my_context->mutex_tls);
+    count = my_context->atfork_sz > 0 ? my_context->atfork_sz : 0;
+    if(count > 0 && my_context->atforks) {
+        if((size_t)count > SIZE_MAX / sizeof(atfork_fnc_t)) {
+            mutex_unlock(&my_context->mutex_tls);
+            return 0;
+        }
+        copy = (atfork_fnc_t*)box_malloc((size_t)count * sizeof(atfork_fnc_t));
+        if(!copy) {
+            mutex_unlock(&my_context->mutex_tls);
+            return 0;
+        }
+        memcpy(copy, my_context->atforks, (size_t)count * sizeof(atfork_fnc_t));
+    } else {
+        count = 0;
+    }
+    mutex_unlock(&my_context->mutex_tls);
+    if(out_entries)
+        *out_entries = copy;
+    if(out_count)
+        *out_count = count;
+    return 1;
+}
+
+void weft_atfork_snapshot_free(atfork_fnc_t* entries)
+{
+    box_free(entries);
+}
+
+/* In a forked child, install a mutable copy of the stable snapshot as the
+ * child context's table, separate from the immutable snapshot used by the
+ * caller for this fork's child callbacks. The inherited old pointer/table may
+ * be torn or dangling if another parent thread was mutating it at fork time;
+ * overwrite the fields without inspecting or freeing the old table (it is
+ * intentionally discarded/leaked in the child until exit/exec).
+ * Returns 1 when the child table was installed (copy succeeded, or count==0),
+ * 0 when !my_context or allocation failed (fail-closed: child table cleared).
+ * The caller always retains ownership of `entries` and frees it after the
+ * child callback loop. */
+int weft_atfork_snapshot_install_in_child(atfork_fnc_t* entries, int count)
+{
+    if(!my_context)
+        return 0;
+    if(count < 0)
+        count = 0;
+    atfork_fnc_t* copy = NULL;
+    if(count > 0) {
+        if(!entries ||
+           (size_t)count > SIZE_MAX / sizeof(atfork_fnc_t)) {
+            my_context->atforks = NULL;
+            my_context->atfork_sz = 0;
+            my_context->atfork_cap = 0;
+            return 0;
+        }
+        copy = (atfork_fnc_t*)box_malloc((size_t)count * sizeof(atfork_fnc_t));
+        if(!copy) {
+            my_context->atforks = NULL;
+            my_context->atfork_sz = 0;
+            my_context->atfork_cap = 0;
+            return 0;
+        }
+        memcpy(copy, entries, (size_t)count * sizeof(atfork_fnc_t));
+    }
+    my_context->atforks = copy;
+    my_context->atfork_sz = count;
+    my_context->atfork_cap = count;
+    return 1;
+}
+
+/* Atomically (under the table lock) detach an ELF from context->elfs and
+ * remove its owned atfork entries. Used before final FreeElfHeader after all
+ * fini/TLS cleanup has completed. */
+void weft_atfork_detach_elf(box64context_t* ctx, elfheader_t* elf)
+{
+    if(!ctx || !elf)
+        return;
+    mutex_lock(&ctx->mutex_tls);
+    if(ctx->elfs) {
+        for(int i = 0; i < ctx->elfsize; ++i) {
+            if(ctx->elfs[i] == elf) {
+                ctx->elfs[i] = NULL;
+                break;
+            }
+        }
+    }
+    if(ctx->atforks) {
+        int dst = 0;
+        for(int i = 0; i < ctx->atfork_sz; ++i) {
+            if(ctx->atforks[i].handle == elf)
+                continue;
+            if(dst != i)
+                ctx->atforks[dst] = ctx->atforks[i];
+            ++dst;
+        }
+        ctx->atfork_sz = dst;
+    } else if(ctx->atfork_sz != 0) {
+        ctx->atfork_sz = 0;
+    }
+    mutex_unlock(&ctx->mutex_tls);
+}
+
 pid_t EXPORT my_fork(x64emu_t* emu)
 {
     #if 1
@@ -1272,10 +1446,16 @@ pid_t EXPORT my_fork(x64emu_t* emu)
     emu->fork = 1;  // use regular fork...
     return 0;
     #else
+    atfork_fnc_t* atforks = NULL;
+    int atfork_count = 0;
+    if(!weft_atfork_snapshot_take(&atforks, &atfork_count)) {
+        errno = ENOMEM;
+        return -1;
+    }
     // execute atforks prepare functions, in reverse order
-    for (int i=my_context->atfork_sz-1; i>=0; --i)
-        if(my_context->atforks[i].prepare)
-            RunFunctionWithEmu(emu, 0, my_context->atforks[i].prepare, 0);
+    for (int i=atfork_count-1; i>=0; --i)
+        if(atforks[i].prepare)
+            RunFunctionWithEmu(emu, 0, atforks[i].prepare, 0);
     int type = emu->type;
     pid_t v;
     v = fork();
@@ -1284,17 +1464,22 @@ pid_t EXPORT my_fork(x64emu_t* emu)
     if(v<0) {
         printf_log(LOG_NONE, "Warning, fork errored... (%d)\n", v);
         // error...
+        weft_atfork_snapshot_free(atforks);
     } else if(v>0) {
         // execute atforks parent functions
-        for (int i=0; i<my_context->atfork_sz; ++i)
-            if(my_context->atforks[i].parent)
-                RunFunctionWithEmu(emu, 0, my_context->atforks[i].parent, 0);
-
+        for (int i=0; i<atfork_count; ++i)
+            if(atforks[i].parent)
+                RunFunctionWithEmu(emu, 0, atforks[i].parent, 0);
+        weft_atfork_snapshot_free(atforks);
     } else /*if(v==0)*/ {
+        // Child: install separate mutable copy of stable snapshot; keep using
+        // the immutable snapshot for this fork's child callback loop.
+        (void)weft_atfork_snapshot_install_in_child(atforks, atfork_count);
         // execute atforks child functions
-        for (int i=0; i<my_context->atfork_sz; ++i)
-            if(my_context->atforks[i].child)
-                RunFunctionWithEmu(emu, 0, my_context->atforks[i].child, 0);
+        for (int i=0; i<atfork_count; ++i)
+            if(atforks[i].child)
+                RunFunctionWithEmu(emu, 0, atforks[i].child, 0);
+        weft_atfork_snapshot_free(atforks);
     }
     return v;
     #endif
@@ -3985,24 +4170,9 @@ EXPORT int32_t my_init_module(x64emu_t* emu, void* module_image, unsigned long s
 EXPORT int32_t my___register_atfork(x64emu_t *emu, void* prepare, void* parent, void* child, void* handle)
 {
     (void)emu;
-    // this is partly incorrect, because the emulated funcionts should be executed by actual fork and not by my_atfork...
-    if(my_context->atfork_sz==my_context->atfork_cap) {
-        my_context->atfork_cap += 4;
-        my_context->atforks = (atfork_fnc_t*)box_realloc(my_context->atforks, my_context->atfork_cap*sizeof(atfork_fnc_t));
-    }
-    int i = my_context->atfork_sz++;
-    my_context->atforks[i].prepare = (uintptr_t)prepare;
-    my_context->atforks[i].parent = (uintptr_t)parent;
-    my_context->atforks[i].child = (uintptr_t)child;
-    elfheader_t* owner = handle ? FindElfAddress(my_context, (uintptr_t)handle) : NULL;
-    if(!owner && prepare)
-        owner = FindElfAddress(my_context, (uintptr_t)prepare);
-    if(!owner && parent)
-        owner = FindElfAddress(my_context, (uintptr_t)parent);
-    if(!owner && child)
-        owner = FindElfAddress(my_context, (uintptr_t)child);
-    my_context->atforks[i].handle = owner;
-    return 0;
+    // this is partly incorrect, because the emulated functions should be executed by actual fork and not by my_atfork...
+    // Owner resolution happens under the atfork table lock inside weft_atfork_add().
+    return weft_atfork_add(prepare, parent, child, handle) < 0 ? ENOMEM : 0;
 }
 
 #if 0
@@ -4993,6 +5163,16 @@ static int weft_guest_madvise(void* addr, size_t length, int advice)
     if(raw_end > UINTPTR_MAX - (X86_PAGE_SIZE - 1))
         return EINVAL;
     end = (raw_end + X86_PAGE_SIZE - 1) & ~(uintptr_t)(X86_PAGE_SIZE - 1);
+
+    /* Use the same per-guest-page validation for every advice and every
+     * supported host page size, including a 4 KiB host page. Never fall back
+     * to a direct host madvise shortcut: if the host page size is unusable
+     * for this equivalent per-guest-page model (non-power-of-two or not a
+     * guest-page multiple), fail closed before any helper uses it. */
+    if(!box64_pagesize || box64_pagesize < X86_PAGE_SIZE ||
+       (box64_pagesize % X86_PAGE_SIZE) != 0 ||
+       (box64_pagesize & (box64_pagesize - 1)) != 0)
+        return EINVAL;
     if(!guestmem_guest_memory_allowed(start, length))
         return EPERM;
 
@@ -5001,27 +5181,11 @@ static int weft_guest_madvise(void* addr, size_t length, int advice)
     if(advice == MADV_DONTNEED_LOCKED)
         is_dontneed = 1;
 #endif
-    if(!is_dontneed) {
-        uintptr_t host_start = ALIGN_DOWN(start);
-        uintptr_t host_end = ALIGN(end);
-        if(host_end < host_start)
-            return EINVAL;
-        if(madvise((void*)host_start, host_end - host_start, advice) != 0)
-            return errno ? errno : EINVAL;
-        return 0;
-    }
 
-    if(box64_pagesize == X86_PAGE_SIZE) {
-        if(madvise(addr, end - start, advice) != 0)
-            return errno ? errno : EINVAL;
-        return 0;
-    }
-
-    /* Host pages are larger than guest pages: never discard/zero a whole
-     * host page. Validate every guest 4K page first; only confirmed guest
-     * private writable anonymous pages may be cleared. Shared guest mappings
-     * keep native DONTNEED semantics (contents are not cleared), while
-     * file/ELF/read-only/untracked pages are rejected without changes. */
+    /* Validate every guest 4K page first; file/ELF/read-only/untracked
+     * pages are rejected without changes. Private guest mappings must be
+     * confirmed guest-owned writable anonymous pages; shared guest mappings
+     * keep native madvise semantics. */
     lockMmapMutex();
     int ret = 0;
     for(uintptr_t page = start; page < end; page += X86_PAGE_SIZE) {
@@ -5043,15 +5207,31 @@ static int weft_guest_madvise(void* addr, size_t length, int advice)
         }
     }
     if(!ret) {
-        for(uintptr_t page = start; page < end; page += X86_PAGE_SIZE) {
-            int flags = 0;
-            if(!weft_lookup_guest_vma(page, &flags)) {
-                ret = EPERM;
-                break;
+        if(is_dontneed) {
+            for(uintptr_t page = start; page < end; page += X86_PAGE_SIZE) {
+                int flags = 0;
+                if(!weft_lookup_guest_vma(page, &flags)) {
+                    ret = EPERM;
+                    break;
+                }
+                if(flags & WEFT_VMA_SHARED)
+                    continue;
+                memset((void*)page, 0, X86_PAGE_SIZE);
             }
-            if(flags & WEFT_VMA_SHARED)
-                continue;
-            memset((void*)page, 0, X86_PAGE_SIZE);
+        } else {
+            uintptr_t host_start = ALIGN_DOWN(start);
+            uintptr_t host_end = ALIGN(end);
+            if(host_end < host_start) {
+                ret = EINVAL;
+            } else if(box64_pagesize > X86_PAGE_SIZE &&
+                      (host_start != start || host_end != end)) {
+                /* A partial host page would let host madvise touch guest
+                 * pages outside the validated range; fail closed. */
+                ret = EINVAL;
+            } else if(madvise((void*)host_start,
+                              host_end - host_start, advice) != 0) {
+                ret = errno ? errno : EINVAL;
+            }
         }
     }
     unlockMmapMutex();
@@ -6569,7 +6749,6 @@ EXPORT char* secure_getenv(const char* name)
         setNeededLibs(lib, NEEDED_LIBS_DEF);
 
 #define CUSTOM_FINI \
-    freeMy();       \
-    return;     // do not unload...
+    freeMy();
 
 #include "wrappedlib_init.h"

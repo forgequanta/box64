@@ -34,6 +34,10 @@ library_t* GetNeededLib(library_t* lib, int idx);
 lib_t* GetMaplib(library_t* lib);
 int GetDeepBind(library_t* lib);
 
+int weft_library_is_unloading(library_t* lib);
+void weft_mark_library_unloading(library_t* lib);
+void weft_clear_library_unloading(library_t* lib);
+void weft_elf_unloading_freed(elfheader_t* h);
 int GetElfIndex(library_t* lib);    // -1 if no elf (i.e. wrapped)
 elfheader_t* GetElf(library_t* lib);    // NULL if no elf (i.e. wrapped)
 void* GetHandle(library_t* lib);    // NULL if not wrapped

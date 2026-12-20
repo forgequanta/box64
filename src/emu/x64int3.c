@@ -38,13 +38,29 @@
 typedef int32_t (*iFpppp_t)(void*, void*, void*, void*);
 
 extern void updateGlibcTidCache(void);
+extern int weft_atfork_snapshot_take(atfork_fnc_t** out_entries, int* out_count);
+extern void weft_atfork_snapshot_free(atfork_fnc_t* entries);
+extern int weft_atfork_snapshot_install_in_child(atfork_fnc_t* entries, int count);
 
 x64emu_t* x64emu_fork(x64emu_t* emu, int forktype)
 {
+    /* Copy the visible atfork list under the table lock, then release the
+     * lock before invoking any guest callback or calling fork(). Mutations
+     * (registration, library unload removal) may proceed concurrently.
+     * Unloading a library whose guest callback is already captured in this
+     * snapshot and still about to run is caller lifetime ordering (UB); the
+     * table itself remains memory-safe and the child gets a stable snapshot. */
+    atfork_fnc_t* atforks = NULL;
+    int atfork_count = 0;
+    if(!weft_atfork_snapshot_take(&atforks, &atfork_count)) {
+        R_EAX = -1;
+        errno = ENOMEM;
+        return emu;
+    }
     // execute atforks prepare functions, in reverse order
-    for (int i=my_context->atfork_sz-1; i>=0; --i)
-        if(my_context->atforks[i].prepare)
-            EmuCall(emu, my_context->atforks[i].prepare);
+    for (int i=atfork_count-1; i>=0; --i)
+        if(atforks[i].prepare)
+            EmuCall(emu, atforks[i].prepare);
     int v;
     int fork_errno = 0;
     if(forktype==2 && emu->forkpty_info) {
@@ -61,24 +77,35 @@ x64emu_t* x64emu_fork(x64emu_t* emu, int forktype)
     if(v < 0) {
         // Fork error: do not run parent/child atfork handlers as if a child
         // or parent continuation existed; preserve host errno for the guest.
+        weft_atfork_snapshot_free(atforks);
     } else if(v > 0) {
         // execute atforks parent functions
-        for (int i=0; i<my_context->atfork_sz; ++i)
-            if(my_context->atforks[i].parent)
-                EmuCall(emu, my_context->atforks[i].parent);
+        for (int i=0; i<atfork_count; ++i)
+            if(atforks[i].parent)
+                EmuCall(emu, atforks[i].parent);
         if(forktype==3) {
             // vfork, the parent wait the end or execve of the son
             while(waitpid(v, NULL, WEXITED) < 0 && errno == EINTR)
                 ;
         }
+        weft_atfork_snapshot_free(atforks);
         errno = fork_errno;
     } else {
-        // Child: refresh guest glibc's cached tid before guest child atfork
-        // callbacks run, then run guest atfork child handlers in order.
+        // Child: box64context's registered host-fork child handler already
+        // reinitialized my_context->mutex_tls (our atfork table lock).
+        // Install a separate mutable copy of the stable snapshot into the
+        // child context before any guest child callback can register/lookup
+        // entries; never touch the possibly torn/dangling inherited table.
+        // `atforks` remains an immutable snapshot for this fork's callbacks,
+        // so child callback re-registration/realloc cannot invalidate it.
+        (void)weft_atfork_snapshot_install_in_child(atforks, atfork_count);
+        // Refresh guest glibc's cached tid before guest child atfork callbacks
+        // run, then run guest atfork child handlers in order.
         updateGlibcTidCache();
-        for (int i=0; i<my_context->atfork_sz; ++i)
-            if(my_context->atforks[i].child)
-                EmuCall(emu, my_context->atforks[i].child);
+        for (int i=0; i<atfork_count; ++i)
+            if(atforks[i].child)
+                EmuCall(emu, atforks[i].child);
+        weft_atfork_snapshot_free(atforks);
     }
     R_EAX = v;
     if(v < 0)

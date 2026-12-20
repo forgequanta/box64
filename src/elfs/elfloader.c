@@ -77,6 +77,25 @@ elfheader_t* LoadAndCheckElfHeader(FILE* f, const char* name, int exec)
 
     h->refcnt = 0;
 
+#ifndef STB_GNU_UNIQUE
+#define STB_GNU_UNIQUE 10
+#endif
+    if (h->DynSym._64) {
+        for (size_t i = 0; i < h->numDynSym; ++i) {
+            size_t bind;
+#ifdef BOX32
+            if (box64_is32bits)
+                bind = ELF32_ST_BIND(h->DynSym._32[i].st_info);
+            else
+#endif
+                bind = ELF64_ST_BIND(h->DynSym._64[i].st_info);
+            if (bind == STB_GNU_UNIQUE) {
+                h->gnuunique = 1;
+                break;
+            }
+        }
+    }
+
     h->file = f;
     h->fileno = fileno(f);
 
@@ -88,6 +107,7 @@ void FreeElfHeader(elfheader_t** head)
     if(!head || !*head)
         return;
     elfheader_t *h = *head;
+    weft_elf_unloading_freed(h);
     if(my_context)
         RemoveElfHeader(my_context, h);
 
@@ -1498,6 +1518,13 @@ void RunDeferredElfInit(x64emu_t *emu)
     box_free(List);
 }
 
+static void weft_run_elf_fini_cb(x64emu_t* emu, uintptr_t f)
+{
+    int ld = weft_libloader_release_for_callback();
+    RunFunctionWithEmu(emu, 0, f, 0);
+    weft_libloader_reacquire_after_callback(ld);
+}
+
 void RunElfFini(elfheader_t* h, x64emu_t *emu)
 {
     if(!h || h->fini_done || !h->init_done)
@@ -1515,7 +1542,7 @@ void RunElfFini(elfheader_t* h, x64emu_t *emu)
         Elf32_Addr *addr = (Elf32_Addr*)(h->finiarray + h->delta);
         for (int i=h->finiarray_sz-1; i>=0; --i) {
             printf_dump(LOG_DEBUG, "Calling Fini[%d] for %s @%p\n", i, ElfName(h), from_ptrv(addr[i]));
-            RunFunctionWithEmu(emu, 0, (uintptr_t)addr[i], 0);
+            weft_run_elf_fini_cb(emu, (uintptr_t)addr[i]);
         }
     } else
     #endif
@@ -1523,14 +1550,14 @@ void RunElfFini(elfheader_t* h, x64emu_t *emu)
         Elf64_Addr *addr = (Elf64_Addr*)(h->finiarray + h->delta);
         for (int i=h->finiarray_sz-1; i>=0; --i) {
             printf_dump(LOG_DEBUG, "Calling Fini[%d] for %s @%p\n", i, ElfName(h), (void*)addr[i]);
-            RunFunctionWithEmu(emu, 0, (uintptr_t)addr[i], 0);
+            weft_run_elf_fini_cb(emu, (uintptr_t)addr[i]);
         }
     }
     // then the "old-style" fini
     if(h->finientry) {
         uintptr_t p = h->finientry + h->delta;
         printf_dump(LOG_DEBUG, "Calling Fini for %s @%p\n", ElfName(h), (void*)p);
-        RunFunctionWithEmu(emu, 0, p, 0);
+        weft_run_elf_fini_cb(emu, p);
     }
     h->init_done = 0;   // can be re-inited again...
     return;

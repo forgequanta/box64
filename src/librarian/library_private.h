@@ -93,6 +93,7 @@ typedef struct library_s {
     lib_t               *maplib;        // local maplib, for dlopen'd library with LOCAL binding (most of the dlopen)
     int                 maplib_ref;     // ref to maplib (not owned)
     size_t              dlopen;   // idx to the dlopen idx (or 0 if not dlopen)
+    int                 unloading; // teardown in progress; fail-closed new open/symbol lookup
 } library_t;
 
 // type for map elements

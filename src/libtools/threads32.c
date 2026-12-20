@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <signal.h>
 #include <errno.h>
+#include <limits.h>
 #include <setjmp.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
@@ -170,31 +171,39 @@ EXPORT int my32_pthread_attr_getstack(x64emu_t* emu, void* attr, ptr_t* stackadd
 
 EXPORT int my32_pthread_attr_setstack(x64emu_t* emu, void* attr, void* stackaddr, size_t stacksize)
 {
-    AddStackSize((uintptr_t)attr, stackaddr, stacksize);
+    (void)emu;
+    if(stacksize == 0 || stacksize > WEFT_PTHREAD_STACK_MAX ||
+       stacksize > (size_t)INT_MAX)
+        return EINVAL;
     //Don't call actual setstack...
-    //return pthread_attr_setstack(attr, stackaddr, stacksize);
-    return pthread_attr_setstacksize(get_attr(attr), stacksize);
+    int ret = pthread_attr_setstacksize(get_attr(attr), stacksize);
+    if(ret == 0)
+        AddStackSize((uintptr_t)attr, stackaddr, stacksize);
+    return ret;
 }
 
 EXPORT int my32_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_routine, void* arg)
 {
     size_t stacksize = 2*1024*1024;    //default stack size is 2Mo
-    void* attr_stack;
-    size_t attr_stacksize;
-    int own;
+    void* attr_stack = NULL;
+    size_t attr_stacksize = 0;
+    int own = 0;
     void* stack = NULL;
     pthread_attr_t* my_attr = NULL;
     pthread_attr_t actual_attr;
 
     if(attr) {
-        size_t stsize;
+        size_t stsize = 0;
         static size_t minsize = 0;
         if(!minsize) {
             minsize = PTHREAD_STACK_MIN;
             if(minsize<512*1024) minsize = 512*1024;
         }
-        if(pthread_attr_getstacksize(get_attr(attr), &stsize)==0)
+        if(pthread_attr_getstacksize(get_attr(attr), &stsize)==0) {
+            if(stsize > WEFT_PTHREAD_STACK_MAX || stsize > (size_t)INT_MAX)
+                return EINVAL;
             stacksize = stsize;
+        }
         if(stacksize<minsize)    // emu and all needs some stack space, don't go too low
             pthread_attr_setstacksize(get_attr(attr), minsize);
         if(stacksize>1*1024*1024)
@@ -206,6 +215,11 @@ EXPORT int my32_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_r
     }
     if(GetStackSize((uintptr_t)attr, &attr_stack, &attr_stacksize))
     {
+        if(attr_stacksize == 0 || attr_stacksize > WEFT_PTHREAD_STACK_MAX ||
+           attr_stacksize > (size_t)INT_MAX) {
+            if(my_attr) pthread_attr_destroy(my_attr);
+            return EINVAL;
+        }
         stack = attr_stack;
         stacksize = attr_stacksize;
         own = 0;
@@ -215,8 +229,17 @@ EXPORT int my32_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_r
         }
     }
     if(!stack) {
+        if(stacksize == 0 || stacksize > WEFT_PTHREAD_STACK_MAX ||
+           stacksize > (size_t)INT_MAX) {
+            if(my_attr) pthread_attr_destroy(my_attr);
+            return EINVAL;
+        }
         //stack = malloc(stacksize);
         stack = box_mmap(NULL, stacksize, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT, -1, 0);
+        if(stack == MAP_FAILED || !stack) {
+            if(my_attr) pthread_attr_destroy(my_attr);
+            return ENOMEM;
+        }
         setProtection_stack((uintptr_t)stack, stacksize, PROT_READ|PROT_WRITE);
         own = 1;
     }
@@ -226,11 +249,29 @@ EXPORT int my32_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_r
             box_munmap(stack, stacksize);
             freeProtection((uintptr_t)stack, stacksize);
         }
+        if(my_attr) pthread_attr_destroy(my_attr);
         return EAGAIN;
     }
 
     emuthread_t *et = (emuthread_t*)box_calloc(1, sizeof(emuthread_t));
-    x64emu_t *emuthread = NewX64Emu(my_context, (uintptr_t)start_routine, (uintptr_t)stack, stacksize, own);
+    if(!et) {
+        if(own) {
+            box_munmap(stack, stacksize);
+            freeProtection((uintptr_t)stack, stacksize);
+        }
+        if(my_attr) pthread_attr_destroy(my_attr);
+        return EAGAIN;
+    }
+    x64emu_t *emuthread = NewX64Emu(my_context, (uintptr_t)start_routine, (uintptr_t)stack, (int)stacksize, own);
+    if(!emuthread) {
+        if(own) {
+            box_munmap(stack, stacksize);
+            freeProtection((uintptr_t)stack, stacksize);
+        }
+        box_free(et);
+        if(my_attr) pthread_attr_destroy(my_attr);
+        return EAGAIN;
+    }
     SetupX64Emu(emuthread, emu);
     et->emu = emuthread;
     et->fnc = (uintptr_t)start_routine;
@@ -263,9 +304,15 @@ EXPORT int my32_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_r
     pthread_t pth = 0;
     int ret = pthread_create(&pth, my_attr?my_attr:get_attr(attr), pthread_routine, et);
     if(my_attr) pthread_attr_destroy(my_attr);
-    if(!ret && t) *(ulong_t*)t = (ulong_t)to_hash((uintptr_t)pth);
+    if(ret != 0) {
+        et->emu = NULL;
+        FreeX64Emu(&emuthread);
+        box_free(et);
+        return ret;
+    }
+    if(t) *(ulong_t*)t = (ulong_t)to_hash((uintptr_t)pth);
     __atomic_store_n(&et->pthread_t_ready, 1, __ATOMIC_RELEASE);
-    return ret;
+    return 0;
 }
 
 EXPORT int my32_pthread_detach(x64emu_t* emu, pthread_t p)
@@ -278,15 +325,39 @@ EXPORT int my32_pthread_detach(x64emu_t* emu, pthread_t p)
     return pthread_detach(p);
 }
 
-void* my32_prepare_thread(x64emu_t *emu, void* f, void* arg, int ssize, void** pet)
+void* my32_prepare_thread(x64emu_t *emu, void* f, void* arg, size_t ssize, void** pet)
 {
-    int stacksize = (ssize)?ssize:(2*1024*1024);    //default stack size is 2Mo
+    if(pet)
+        *pet = NULL;
+    if(ssize > WEFT_PTHREAD_STACK_MAX || ssize > (size_t)INT_MAX) {
+        errno = EINVAL;
+        return NULL;
+    }
+    size_t stacksize = (ssize)?ssize:(size_t)(2*1024*1024);    //default stack size is 2Mo
+    if(stacksize == 0 || stacksize > WEFT_PTHREAD_STACK_MAX ||
+       stacksize > (size_t)INT_MAX) {
+        errno = EINVAL;
+        return NULL;
+    }
     //void* stack = malloc(stacksize);
     void* stack = mmap(NULL, stacksize, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT, -1, 0);
-    if(stack==MAP_FAILED)
+    if(stack==MAP_FAILED) {
+        errno = EAGAIN;
         return NULL;
+    }
     emuthread_t *et = (emuthread_t*)box_calloc(1, sizeof(emuthread_t));
-    x64emu_t *emuthread = NewX64Emu(emu->context, (uintptr_t)f, (uintptr_t)stack, stacksize, 1);
+    if(!et) {
+        munmap(stack, stacksize);
+        errno = ENOMEM;
+        return NULL;
+    }
+    x64emu_t *emuthread = NewX64Emu(emu->context, (uintptr_t)f, (uintptr_t)stack, (int)stacksize, 1);
+    if(!emuthread) {
+        munmap(stack, stacksize);
+        box_free(et);
+        errno = EAGAIN;
+        return NULL;
+    }
     SetupX64Emu(emuthread, emu);
     et->emu = emuthread;
     et->fnc = (uintptr_t)f;
@@ -298,7 +369,8 @@ void* my32_prepare_thread(x64emu_t *emu, void* f, void* arg, int ssize, void** p
         DBGetBlock(emu, (uintptr_t)f, 1, 1);
     }
     #endif
-    *pet =  et;
+    if(pet)
+        *pet = et;
     return pthread_routine;
 }
 
@@ -902,18 +974,23 @@ EXPORT int my32_pthread_attr_setstackaddr(x64emu_t* emu, void* attr, void* p)
 }
 EXPORT int my32_pthread_attr_setstacksize(x64emu_t* emu, void* attr, size_t p)
 {
-    if(p<0xc000 || (p&4095)) {
+    (void)emu;
+    if(p<0xc000 || (p&4095) || p > WEFT_PTHREAD_STACK_MAX ||
+       p > (size_t)INT_MAX) {
         errno = EINVAL;
         return -1;
     }
-    size_t size;
+    size_t size = 0;
     void* pp = NULL;
     GetStackSize((uintptr_t)attr, &pp, &size);
-    AddStackSize((uintptr_t)attr, pp, p);
     // PTHREAD_STACK_MIN on x86 might be lower than the current platform...
+    size_t host_p = p;
     if(p>=0xc000 && p<(size_t)PTHREAD_STACK_MIN && !(p&4095))
-        p = PTHREAD_STACK_MIN;
-    return pthread_attr_setstacksize(get_attr(attr), p);
+        host_p = PTHREAD_STACK_MIN;
+    int ret = pthread_attr_setstacksize(get_attr(attr), host_p);
+    if(ret == 0)
+        AddStackSize((uintptr_t)attr, pp, p);
+    return ret;
 }
 
 

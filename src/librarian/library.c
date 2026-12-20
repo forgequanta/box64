@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <link.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 
 #include "debug.h"
 #include "library.h"
@@ -28,8 +29,12 @@
 #include "elfs/elfloader_private.h"
 #include "library_inner.h"
 #include "tbb.h"
+#include "cleanup.h"
 
 #include "wrappedlibs.h"
+
+extern void weft_atfork_detach_elf(box64context_t* ctx, elfheader_t* elf);
+
 // create the native lib list
 #define GO(P, N) int wrapped##N##_init(library_t* lib, box64context_t *box64); \
                  void wrapped##N##_fini(library_t* lib);
@@ -279,7 +284,10 @@ static void initWrappedLib(library_t *lib, box64context_t* context) {
             lib->getweak = WrappedLib_GetWeak;
             lib->getlocal = WrappedLib_GetLocal;
             lib->type = LIB_WRAPPED;
-            lib->w.refcnt = 1;
+            /* Match emulated ELFs: the owning AddNeededLib reference is
+             * added after NewLibrary returns, so the initial count starts at
+             * zero and the final dlclose can actually free the wrapper. */
+            lib->w.refcnt = 0;
             // Call librarian to load all dependant elf
             if(AddNeededLib(context->maplib, 0, 0, 0, lib->w.needed, NULL, context, thread_get_emu())) {
                 printf_log(LOG_NONE, "Error: loading a needed libs in elf %s\n", lib->name);
@@ -621,40 +629,158 @@ int FiniLibrary(library_t* lib, x64emu_t* emu)
     return 1;   // bad type
 }
 
+/* During a recursive Free1Library unload chain (parent + needed/deferred
+ * dependencies), run all guest fini/atexit callbacks first while keeping every
+ * unloading ELF mapped, then drain current-thread TLS destructors for all of
+ * them (including entries registered from fini callbacks, possibly targeting
+ * another ELF in the same chain), and only then unmap via FreeElfHeader. */
+typedef struct weft_deferred_elf_s {
+    elfheader_t* h;
+    struct weft_deferred_elf_s* next;
+} weft_deferred_elf_t;
+
+static _Thread_local int weft_elf_unload_depth = 0;
+static _Thread_local weft_deferred_elf_t* weft_deferred_elfs = NULL;
+
+static int weft_deferred_elf_add(elfheader_t* h)
+{
+    weft_deferred_elf_t* n =
+        (weft_deferred_elf_t*)box_calloc(1, sizeof(*n));
+    weft_deferred_elf_t** tail = &weft_deferred_elfs;
+    if (!n)
+        return 0;
+    n->h = h;
+    while (*tail)
+        tail = &(*tail)->next;
+    *tail = n;
+    return 1;
+}
+
+static void weft_run_deferred_elf_cleanup(x64emu_t* emu, int final_unmap)
+{
+    if (!weft_deferred_elfs)
+        return;
+    if (!emu && my_context) {
+        emu = thread_get_emu_no_create();
+        if (!emu && thread_emu_ready())
+            emu = thread_get_emu();
+    }
+    if (!emu) {
+        printf_log(LOG_NONE,
+                   "Error: weft-library: deferred ELF unload without current "
+                   "emulator; TLS cleanup lists cannot be drained on this "
+                   "thread\n");
+    }
+    if (emu) {
+        int budget = 4096;
+        for (int pass = 0; pass < 64 && budget > 0; ++pass) {
+            int executed = 0;
+            for (weft_deferred_elf_t* e = weft_deferred_elfs; e;
+                 e = e->next) {
+                if (!e->h || !CallThreadCleanupHasPendingForElf(emu, e->h))
+                    continue;
+                if (budget <= 0)
+                    break;
+                int n = CallThreadCleanupForElfBudget(emu, e->h, budget);
+                budget -= n;
+                executed += n;
+            }
+            int any = 0;
+            for (weft_deferred_elf_t* e = weft_deferred_elfs; e;
+                 e = e->next) {
+                if (e->h && CallThreadCleanupHasPendingForElf(emu, e->h)) {
+                    any = 1;
+                    break;
+                }
+            }
+            if (!any || executed == 0)
+                break;
+        }
+        if (final_unmap) {
+            for (weft_deferred_elf_t* e = weft_deferred_elfs; e;
+                 e = e->next) {
+                if (e->h && CallThreadCleanupHasPendingForElf(emu, e->h)) {
+                    printf_log(LOG_NONE,
+                               "Error: TLS destructor for unloaded ELF %s kept "
+                               "re-registering; discarding remaining entries "
+                               "before unmap\n",
+                               e->h->name ? e->h->name : "(unknown)");
+                    CallThreadCleanupDiscardForElf(emu, e->h);
+                }
+            }
+        }
+    }
+    if (final_unmap) {
+        weft_deferred_elf_t* list = weft_deferred_elfs;
+        weft_deferred_elfs = NULL;
+        while (list) {
+            weft_deferred_elf_t* next = list->next;
+            if (list->h) {
+                /* All guest fini and deferred TLS destructors are done; now
+                 * detach the ELF and its atfork entries in one table-lock
+                 * critical section before unmapping/freeing the ELF. */
+                if(my_context)
+                    weft_atfork_detach_elf(my_context, list->h);
+                FreeElfHeader(&list->h);
+            }
+            box_free(list);
+            list = next;
+        }
+    }
+}
+
+static void weft_flush_deferred_elfs(x64emu_t* emu)
+{
+    weft_run_deferred_elf_cleanup(emu, 1);
+}
+
 void Free1Library(library_t **the_lib, x64emu_t* emu)
 {
     if(!(*the_lib)) return;
 
+    int unload_top = (weft_elf_unload_depth == 0);
+    lockLibLoader();
+    weft_elf_unload_depth++;
     library_t* lib = *the_lib;
+    size_t dlopen_idx = lib->dlopen;
+    /* Clear caller slots (which may point into the realloc-able dllibs array)
+     * before any fini/TLS callback can re-enter dlopen and move that array. */
+    if (the_lib)
+        *the_lib = NULL;
+    /* Mark the target before any guest fini callback can temporarily release
+     * the lib-loader lock: concurrent open/symbol lookup must fail closed. */
+    weft_mark_library_unloading(lib);
 
     FiniLibrary(lib, emu);
 
     printf_dlsym_dump(LOG_DEBUG, "Free1Library %s\n", lib->name?:"???");
-    // remove lib from maplib/local_maplib...
-    if(my_context) {
+    int lib_type = lib->type;
+    /* Keep wrapped libraries in maplib/local_maplib until their fini (and
+     * FreeBridge) completes so unloading bridge-window queries can still find
+     * them. Emulated libraries keep the historical removal point. */
+    if(my_context && lib_type != LIB_WRAPPED) {
         MapLibRemoveLib(my_context->maplib, lib);
         MapLibRemoveLib(my_context->local_maplib, lib);
     }
     // free elf is relevant
-    int lib_type = lib->type;
     // Handle needed for cleaning
     needed_libs_t* needed = (lib_type==LIB_EMULATED && lib->e.elf)?lib->e.elf->needed:((lib_type==LIB_WRAPPED)?lib->w.needed:NULL);
     if(needed)
         needed = copy_neededlib(needed);
     // free elf
     if(lib_type==LIB_EMULATED) {
-        // remove the atfork associated to the elf header
-        if(my_context)
-            for(int i=my_context->atfork_sz-1; i>=0; --i) {
-                if(my_context->atforks[i].handle == lib->e.elf) {
-                    // find one, remove it by copying above data and decrementing atfork_sz
-                    int next = i+1;
-                    if(next!=my_context->atfork_sz)
-                        memmove(my_context->atforks+i, my_context->atforks+next, (my_context->atfork_sz-next)*sizeof(atfork_fnc_t));
-                    --my_context->atfork_sz;
-                }
+        if (lib->e.elf) {
+            if (!weft_deferred_elf_add(lib->e.elf)) {
+                /* Cannot defer: drain this ELF's TLS cleanup now, then detach
+                 * and remove its atfork entries together before freeing. */
+                CallThreadCleanupForElf(emu, lib->e.elf);
+                if(my_context)
+                    weft_atfork_detach_elf(my_context, lib->e.elf);
+                FreeElfHeader(&lib->e.elf);
+            } else {
+                lib->e.elf = NULL;
             }
-        FreeElfHeader(&lib->e.elf);
+        }
     }
 
     // No "Fini" logic here, only memory handling
@@ -666,7 +792,24 @@ void Free1Library(library_t **the_lib, x64emu_t* emu)
     lib->maplib = NULL;
     lib->maplib_ref = 0;
     if(lib_type!=LIB_UNNKNOW && lib->fini) {
-        lib->fini(lib);
+        if(lib_type == LIB_WRAPPED) {
+            /* Execute pending fini-registered TLS destructors while this
+             * wrapper's bridge and all deferred ELFs are still mapped, but do
+             * NOT unmap deferred ELFs inside the recursive unload chain. */
+            weft_run_deferred_elf_cleanup(emu, 0);
+            /* Host dlclose/fini may block or re-enter; keep the library in
+             * the maps with its unloading snapshot visible while releasing
+             * the lib-loader lock across the callback, like guest fini. */
+            int depth = weft_libloader_release_for_callback();
+            lib->fini(lib);
+            weft_libloader_reacquire_after_callback(depth);
+        } else {
+            lib->fini(lib);
+        }
+    }
+    if(lib_type == LIB_WRAPPED && my_context) {
+        MapLibRemoveLib(my_context->maplib, lib);
+        MapLibRemoveLib(my_context->local_maplib, lib);
     }
     box_free(lib->name);
     box_free(lib->path);
@@ -692,9 +835,10 @@ void Free1Library(library_t **the_lib, x64emu_t* emu)
             kh_destroy(symbol2map, lib->w.symbol2map);
     }
 
-    // remove from the dlopen collection
-    if(lib->dlopen)
-        RemoveDlopen(the_lib, lib->dlopen);
+    // remove from the dlopen collection by stable index (dllibs may have
+    // been reallocated by a re-entrant dlopen during fini callbacks)
+    if(dlopen_idx)
+        RemoveDlopen(NULL, dlopen_idx);
     // and from the linkmap, as l_name points to lib->path (or a native name) that is gone now
     if(my_context) {
         #ifdef BOX32
@@ -704,16 +848,19 @@ void Free1Library(library_t **the_lib, x64emu_t* emu)
         #endif
             removeLinkMapLib(lib);
     }
+    weft_clear_library_unloading(lib);
     initDummyLib(lib);
     //box_free(lib);
-    if(*the_lib == lib)
-        *the_lib = NULL;
     // handle needed libs now
     if(needed) {
         for(int i=0; i<needed->size; ++i)
             DecRefCount(&needed->libs[i], emu);
         free_neededlib(needed);
     }
+    weft_elf_unload_depth--;
+    if (unload_top)
+        weft_flush_deferred_elfs(emu);
+    unlockLibLoader();
 }
 
 char* GetNameLib(library_t* lib)
@@ -773,9 +920,71 @@ int IsSameLib(library_t* lib, const char* path)
     box_free(name);
     return ret;
 }
+int weft_library_is_unloading(library_t* lib)
+{
+    if(!lib)
+        return 0;
+    if(lib->unloading)
+        return 1;
+    if(lib->type == LIB_EMULATED && lib->e.elf && lib->e.elf->unloading)
+        return 1;
+    return 0;
+}
+
+static void weft_mark_elf_unloading_locked(elfheader_t* h)
+{
+    if(h)
+        h->unloading = 1;
+}
+
+static void weft_clear_elf_unloading_locked(elfheader_t* h)
+{
+    if(h)
+        h->unloading = 0;
+}
+
+static void weft_mark_library_unloading_locked(library_t* lib)
+{
+    if(!lib)
+        return;
+    lib->unloading = 1;
+    if(lib->type == LIB_EMULATED && lib->e.elf)
+        weft_mark_elf_unloading_locked(lib->e.elf);
+}
+
+static void weft_clear_library_unloading_locked(library_t* lib)
+{
+    if(lib)
+        lib->unloading = 0;
+}
+
+void weft_mark_library_unloading(library_t* lib)
+{
+    if(!lib)
+        return;
+    lockLibLoader();
+    weft_mark_library_unloading_locked(lib);
+    unlockLibLoader();
+}
+
+void weft_clear_library_unloading(library_t* lib)
+{
+    if(!lib)
+        return;
+    lockLibLoader();
+    weft_clear_library_unloading_locked(lib);
+    unlockLibLoader();
+}
+
+void weft_elf_unloading_freed(elfheader_t* h)
+{
+    if(h)
+        h->unloading = 0;
+}
+
 int GetLibWeakSymbolStartEnd(library_t* lib, const char* name, uintptr_t* start, uintptr_t* end, size_t size, int* weak, int* version, const char** vername, int local, int* veropt, void** elfsym)
 {
-    if(!name[0] || !lib || (lib->type==LIB_UNNKNOW))
+    if(!name[0] || !lib || (lib->type==LIB_UNNKNOW) || weft_library_is_unloading(lib))
         return 0;
     // get a new symbol
     if(lib->getweak(lib, name, start, end, size, weak, version, vername, local, veropt, elfsym)) {
@@ -787,7 +996,7 @@ int GetLibWeakSymbolStartEnd(library_t* lib, const char* name, uintptr_t* start,
 }
 int GetLibGlobalSymbolStartEnd(library_t* lib, const char* name, uintptr_t* start, uintptr_t* end, size_t size, int* weak, int* version, const char** vername, int local, int* veropt, void** elfsym)
 {
-    if(!name[0] || !lib || (lib->type==LIB_UNNKNOW))
+    if(!name[0] || !lib || (lib->type==LIB_UNNKNOW) || weft_library_is_unloading(lib))
         return 0;
     // get a new symbol
     if(lib->getglobal(lib, name, start, end, size, weak, version, vername, local, veropt, elfsym)) {
@@ -799,7 +1008,7 @@ int GetLibGlobalSymbolStartEnd(library_t* lib, const char* name, uintptr_t* star
 }
 int GetLibLocalSymbolStartEnd(library_t* lib, const char* name, uintptr_t* start, uintptr_t* end, size_t size, int* weak, int* version, const char** vername, int local, int* veropt, void** elfsym)
 {
-    if(!name[0] || !lib || (lib->type==LIB_UNNKNOW))
+    if(!name[0] || !lib || (lib->type==LIB_UNNKNOW) || weft_library_is_unloading(lib))
         return 0;
     // get a new symbol
     if(lib->getlocal(lib, name, start, end, size, weak, version, vername, local, veropt, elfsym)) {
@@ -809,6 +1018,62 @@ int GetLibLocalSymbolStartEnd(library_t* lib, const char* name, uintptr_t* start
     // nope
     return 0;
 }
+
+static int weft_unloading_elf_matches(elfheader_t* h, const char* path,
+                                      const char* name, const char* rpath)
+{
+    if(!h || !h->unloading)
+        return 0;
+    if(h->name && name && !strcmp(h->name, name))
+        return 1;
+    if(h->soname && (!strcmp(h->soname, path) || (name && !strcmp(h->soname, name))))
+        return 1;
+    if(h->path && rpath && !strcmp(h->path, rpath))
+        return 1;
+    if(h->path && !strcmp(h->path, path))
+        return 1;
+    return 0;
+}
+
+int weft_is_unloading_path(const char* path)
+{
+    if(!my_context || !path || !path[0])
+        return 0;
+    if(my_context->maplib) {
+        for(int i=0; i<my_context->maplib->libsz; ++i) {
+            library_t* lib = my_context->maplib->libraries[i];
+            if(lib && lib->unloading && IsSameLib(lib, path))
+                return 1;
+        }
+    }
+    if(my_context->local_maplib) {
+        for(int i=0; i<my_context->local_maplib->libsz; ++i) {
+            library_t* lib = my_context->local_maplib->libraries[i];
+            if(lib && lib->unloading && IsSameLib(lib, path))
+                return 1;
+        }
+    }
+    if(my_context->elfs && my_context->elfsize > 0) {
+        char rpath[PATH_MAX];
+        rpath[0] = '\0';
+        if(strchr(path, '/'))
+            (void)box_realpath(path, rpath);
+        char* name = Path2Name(path);
+        int found = 0;
+        for(int i=0; i<my_context->elfsize; ++i) {
+            if(weft_unloading_elf_matches(my_context->elfs[i], path, name,
+                                          rpath[0] ? rpath : NULL)) {
+                found = 1;
+                break;
+            }
+        }
+        box_free(name);
+        if(found)
+            return 1;
+    }
+    return 0;
+}
+
 int GetElfIndex(library_t* lib)
 {
     if(!lib || lib->type!=LIB_EMULATED)

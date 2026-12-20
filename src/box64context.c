@@ -219,42 +219,16 @@ void initCycleLog(box64context_t* context)
     }
 }
 
+#include "../../../include/weft_default_policy_table.h"
+
 EXPORTDYN
 /*
- * Built-in default library classification (task 5.3). Keep this table and
- * strict ".so(\.digits)*" matching rule identical to src/loader/policy.c;
- * the loader suite compares the direct-engine default against that policy
- * oracle for boundary names.
+ * Built-in default library classification. The token table is shared with
+ * src/loader/policy.c via weft_default_policy_table.h; the strict
+ * ".so(\.digits)*" matcher below is identical to the loader matcher.
  */
 static const char* const weft_default_wrapped_libs[] = {
-    "libc.so",          "libm.so",          "libpthread.so",
-    "libdl.so",         "librt.so",         "ld-linux-x86-64.so",
-    "libresolv.so",     "libutil.so",       "libanl.so",
-    "libcrypt.so",      "libnsl.so",        "libmvec.so",
-    "libatomic.so",     "libbsd.so",
-    "libX11.so",        "libXext.so",       "libXrender.so",
-    "libXrandr.so",     "libXfixes.so",     "libXcursor.so",
-    "libXi.so",         "libXinerama.so",   "libXxf86vm.so",
-    "libXft.so",        "libXss.so",        "libXpm.so",
-    "libXau.so",        "libXdmcp.so",      "libX11-xcb.so",
-    "libXtst.so",       "libXt.so",         "libXaw.so",
-    "libXcomposite.so", "libXdamage.so",    "libXpresent.so",
-    "libXmu.so",        "libSM.so",         "libICE.so",
-    "libxkbcommon.so",  "libxkbcommon-x11.so",
-    "libxkbfile.so",    "libxkbregistry.so",
-    "libxcb.so",        "libxcb-cursor.so", "libxcb-xfixes.so",
-    "libxcb-shape.so",  "libxcb-shm.so",    "libxcb-randr.so",
-    "libxcb-present.so", "libxcb-image.so", "libxcb-keysyms.so",
-    "libxcb-xtest.so",  "libxcb-glx.so",    "libxcb-dri2.so",
-    "libxcb-dri3.so",   "libxcb-icccm.so",  "libxcb-util.so",
-    "libxcb-render-util.so", "libxcb-render.so", "libxcb-res.so",
-    "libxcb-sync.so",   "libxcb-xinerama.so", "libxcb-xinput.so",
-    "libxcb-xkb.so",
-    "libGL.so",         "libGLX.so",        "libGLX_nvidia.so",
-    "libEGL.so",        "libGLESv2.so",     "libGLU.so",
-    "libOpenGL.so",     "libasound.so",     "libpulse.so",
-    "libpulse-simple.so", "libpulse-mainloop-glib.so",
-    "libvulkan.so",     "libtcmalloc_minimal.so",
+    WEFT_DEFAULT_WRAPPED_LIB_TOKENS,
     NULL
 };
 
@@ -492,7 +466,7 @@ void FreeBox64Context(box64context_t** context)
         box_free(ctx->envv[i]);
     box_free(ctx->envv);*/
 
-    if(ctx->atfork_sz) {
+    if(ctx->atforks || ctx->atfork_sz || ctx->atfork_cap) {
         box_free(ctx->atforks);
         ctx->atforks = NULL;
         ctx->atfork_sz = ctx->atfork_cap = 0;

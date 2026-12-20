@@ -4,6 +4,7 @@
 // This is a minimal, independent in-process engine built on box64's mainobj
 // without libbox64.c and without any libpython integration.
 #include "weft_engine.h"
+#include "weft_engine_protocol.h"
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -17,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "debug.h"
@@ -43,6 +45,7 @@
 #include "alternate.h"
 #include "signals.h"
 #include "wrapper.h"
+#include "weft_default_policy_table.h"
 #include "emu/x64emu_private.h"
 #include "emu/x87emu_private.h"
 
@@ -70,10 +73,14 @@ void weft_box64_set_exit_policy(int policy);
 int weft_box64_get_exit_policy(void);
 void weft_thread_context_begin(box64context_t* context, uint64_t generation);
 void weft_thread_context_end(box64context_t* context, uint64_t generation);
-void weft_thread_cleanup_others(box64context_t* context, uint64_t generation);
-void weft_thread_wait_quiescent(box64context_t* context, uint64_t generation,
-                                int wait_pending_cleanup, int timeout_ms);
 void CallThreadCleanupForElf(x64emu_t* emu, elfheader_t* h);
+int weft_dlclose_final_targets(x64emu_t* emu, void* handle,
+                               elfheader_t*** out_elfs, int* out_nelfs,
+                               library_t*** out_libs, int* out_nlibs);
+int weft_find_owner_handle_for_addr_ex(x64emu_t* emu, void* addr,
+                                       void* exclude_handle,
+                                       void** out_handle,
+                                       int* out_retained);
 int weft_thread_emu_matches(x64emu_t* emu, box64context_t* context,
                             uint64_t generation);
 extern __thread int weft_plt_unresolved_abort;
@@ -93,7 +100,6 @@ typedef struct weft_callback_entry {
     char* signature;
     uintptr_t bridge;
     uint32_t token;
-    int valid;
 } weft_callback_entry_t;
 
 struct weft_engine {
@@ -104,12 +110,10 @@ struct weft_engine {
      * replaced context instead of operating on another generation. */
     box64context_t* context;
     pthread_mutex_t op_lock;
-    /* Serializes engine-call/callback bridge quiesce against cleanup. */
+    /* Guards initialized/callback_shutting_down transitions; valid calls are
+     * ordered by the caller, and no quiesce wait is performed here. */
     pthread_mutex_t lifecycle_lock;
-    pthread_cond_t lifecycle_cond;
     int callback_shutting_down;
-    int active_calls;
-    int active_callbacks;
     char* library_paths;
     char* log_path;
     int dynarec;
@@ -149,11 +153,7 @@ static void weft_engine_atfork_child(void)
         pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
         pthread_mutex_init(&e->op_lock, &attr);
         pthread_mutexattr_destroy(&attr);
-        /* Vanished threads cannot be waited for in the fork child. */
         pthread_mutex_init(&e->lifecycle_lock, NULL);
-        pthread_cond_init(&e->lifecycle_cond, NULL);
-        e->active_calls = 0;
-        e->active_callbacks = 0;
     }
 }
 
@@ -168,6 +168,18 @@ static __thread char weft_tls_error[512];
  * nested calls (depth > 0); top-level guest mutations persist across host
  * calls as part of the guest process state. */
 static __thread int weft_call_depth = 0;
+static __thread int weft_teardown_depth = 0;
+
+/* True when this thread is already inside a guest call or running fini/TLS
+ * cleanup for a teardown. Such nested frames may legally re-enter the engine
+ * while the context is still alive. */
+static int weft_in_active_frame(void)
+{
+    return weft_call_depth > 0 || weft_teardown_depth > 0;
+}
+
+static void weft_set_error(const char* fmt, ...);
+static void weft_clear_error(void);
 
 static void weft_set_error(const char* fmt, ...)
 {
@@ -341,28 +353,24 @@ static void add_trimmed_library_paths(const char* list,
 static void setup_library_paths(box64context_t* ctx, const char* explicit_paths)
 {
     /* Documented default search set (used only when library_paths is unset,
-     * empty or whitespace-only). When library_paths is explicit, it is the
-     * sole non-ELF search source: no host default directories and no host
-     * environment variables are appended. ELF RPATH/RUNPATH/$ORIGIN still
-     * resolve through box64's LoadNeededLibs/ExpandNeededLibs. */
-    static const char* const default_liblist =
-        ".:lib:lib64:x86_64:bin64:libs64";
+     * empty or whitespace-only). Shared with src/loader/policy.c through
+     * weft_default_policy_table.h so the two copies cannot drift. When
+     * library_paths is explicit, it is the sole non-ELF search source: no
+     * host default directories and no host environment variables are
+     * appended. ELF RPATH/RUNPATH/$ORIGIN still resolve through box64's
+     * LoadNeededLibs/ExpandNeededLibs. */
     if (has_explicit_library_path(explicit_paths)) {
         add_trimmed_library_paths(explicit_paths, &ctx->box64_ld_lib);
     } else {
-        add_trimmed_library_paths(default_liblist, &ctx->box64_ld_lib);
-
+        add_trimmed_library_paths(WEFT_DEFAULT_LIBRARY_RELATIVE_PATHS,
+                                  &ctx->box64_ld_lib);
+        /* Only append default absolute directories that exist on this host,
+         * matching the documented loader policy and shared-table contract. */
         static const char* const default_dirs[] = {
-            "/lib/x86_64-linux-gnu",
-            "/usr/lib/x86_64-linux-gnu",
-            "/usr/x86_64-linux-gnu/lib",
-            "/usr/lib/box64-x86_64-linux-gnu",
-            "/opt/box64/lib64",
-            "/usr/gnemul/lat-x86_64/lib/x86_64-linux-gnu",
-            "/usr/gnemul/lat-x86_64/usr/lib/x86_64-linux-gnu",
-            NULL
+            WEFT_DEFAULT_LIBRARY_ABSOLUTE_DIR_LIST
         };
-        for (int i = 0; default_dirs[i]; ++i) {
+        for (size_t i = 0;
+             i < sizeof(default_dirs) / sizeof(default_dirs[0]); ++i) {
             if (FileExist(default_dirs[i], 0))
                 AddPath(default_dirs[i], &ctx->box64_ld_lib, 1);
         }
@@ -423,7 +431,9 @@ static int weft_engine_emu_context_valid(weft_engine* e, x64emu_t* emu)
 static x64emu_t* ensure_emu(weft_engine* e)
 {
     box64context_t* ctx;
-    if (!e || !e->initialized || !e->context || !my_context)
+    if (!e || !e->context || !my_context)
+        return NULL;
+    if (!e->initialized && !weft_in_active_frame())
         return NULL;
     ctx = e->context;
     if (my_context != ctx)
@@ -457,7 +467,6 @@ static void free_callback_entries(weft_engine* e)
                      __ATOMIC_RELEASE);
     while (p) {
         weft_callback_entry_t* next = p->next;
-        __atomic_store_n(&p->valid, 0, __ATOMIC_RELEASE);
         box_free(p->signature);
         box_free(p);
         p = next;
@@ -507,10 +516,7 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     pthread_mutex_init(&e->op_lock, &mattr);
     pthread_mutexattr_destroy(&mattr);
     pthread_mutex_init(&e->lifecycle_lock, NULL);
-    pthread_cond_init(&e->lifecycle_cond, NULL);
     e->callback_shutting_down = 0;
-    e->active_calls = 0;
-    e->active_callbacks = 0;
     e->generation = atomic_fetch_add_explicit(&g_next_engine_generation, 1,
                                               memory_order_relaxed);
     e->dynarec = c.dynarec;
@@ -530,7 +536,6 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
         weft_set_error("weft_engine_init: engine is already initialized (single-instance)");
         pthread_mutex_destroy(&e->op_lock);
         pthread_mutex_destroy(&e->lifecycle_lock);
-        pthread_cond_destroy(&e->lifecycle_cond);
         box_free(e->library_paths);
         box_free(e->log_path);
         box_free(e);
@@ -546,7 +551,6 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
                            e->log_path, strerror(saved_errno));
             pthread_mutex_destroy(&e->op_lock);
             pthread_mutex_destroy(&e->lifecycle_lock);
-            pthread_cond_destroy(&e->lifecycle_cond);
             box_free(e->library_paths);
             box_free(e->log_path);
             box_free(e);
@@ -737,54 +741,47 @@ fail:
     pthread_mutex_unlock(&g_engine_mutex);
     pthread_mutex_destroy(&e->op_lock);
     pthread_mutex_destroy(&e->lifecycle_lock);
-    pthread_cond_destroy(&e->lifecycle_cond);
     box_free(e->library_paths);
     box_free(e->log_path);
     box_free(e);
     return fail_code;
 }
 
-void weft_engine_cleanup(weft_engine* e)
+static int weft_engine_cleanup_internal(weft_engine* e)
 {
     if (!e)
-        return;
+        return WEFT_OK;
     pthread_mutex_lock(&g_engine_mutex);
     if (g_active_engine != e) {
         pthread_mutex_unlock(&g_engine_mutex);
-        return;
+        return WEFT_OK;
     }
-    /* Block new engine calls/bridge dispatches immediately and wait for all
-     * in-flight guest calls and callback bridge invocations to leave before
-     * tearing down the box64 context or freeing callback records. */
+    /* Gate new root calls. Final unload has no concurrent valid guest users
+     * by contract; cleanup runs teardown directly without quiesce waits. */
     int was_init;
     pthread_mutex_lock(&e->lifecycle_lock);
     was_init = e->initialized;
     e->initialized = 0;
     e->callback_shutting_down = 1;
-    while (e->active_calls > 0 || e->active_callbacks > 0)
-        pthread_cond_wait(&e->lifecycle_cond, &e->lifecycle_lock);
     pthread_mutex_unlock(&e->lifecycle_lock);
 
     if (was_init && my_context) {
         x64emu_t* emu = thread_get_emu_no_create();
         if (!emu && thread_emu_ready())
             emu = thread_get_emu();
-        /* Finish all guest TLS destructors while DSO mappings are still
-         * present: current thread first, then every other live thread's
-         * detached emu (quiesced before closing libraries). */
+        weft_teardown_depth++;
         if (emu)
             CallThreadCleanup(emu);
-        weft_thread_cleanup_others(my_context, e->generation);
         if (emu)
             CallAllCleanup(emu);
         /* Drain any destructor registered while atexit callbacks ran, still
          * before any DSO mapping is closed. */
         if (emu)
             CallThreadCleanup(emu);
-        e->context = NULL;
         closeAllDLOpened();
+        e->context = NULL;
         /* Clear active-generation routing and detach any remaining nodes.
-         * Guest code/cleanup must not run after closeAllDLOpened(). */
+         * Guest code/cleanup must not run after closeAll. */
         weft_thread_context_end(my_context, e->generation);
         if (thread_emu_ready())
             thread_set_emu(NULL);  // TLS cleanup is already done; free emu/TLS
@@ -809,6 +806,7 @@ void weft_engine_cleanup(weft_engine* e)
             munmap(st, stsz);
         box64_quit = 0;
         box64_guest_name = NULL;
+        weft_teardown_depth--;
     }
     free_callback_entries(e);
 
@@ -822,15 +820,21 @@ void weft_engine_cleanup(weft_engine* e)
     pthread_mutex_unlock(&g_engine_mutex);
     pthread_mutex_destroy(&e->op_lock);
     pthread_mutex_destroy(&e->lifecycle_lock);
-    pthread_cond_destroy(&e->lifecycle_cond);
     box_free(e->library_paths);
     box_free(e->log_path);
     box_free(e);
+    weft_clear_error();
+    return WEFT_OK;
+}
+
+void weft_engine_cleanup(weft_engine* e)
+{
+    (void)weft_engine_cleanup_internal(e);
 }
 
 void* weft_engine_dlopen(weft_engine* e, const char* path, int mode)
 {
-    if (!e || !e->initialized) {
+    if (!e || (!e->initialized && !weft_in_active_frame())) {
         weft_set_error("weft_engine_dlopen: engine is not initialized");
         return NULL;
     }
@@ -842,6 +846,13 @@ void* weft_engine_dlopen(weft_engine* e, const char* path, int mode)
     if (!emu) {
         weft_set_error("weft_engine_dlopen(\"%s\"): no emulator context for current thread",
                        path);
+        return NULL;
+    }
+    pthread_mutex_lock(&e->lifecycle_lock);
+    int deny = !e->initialized || e->callback_shutting_down;
+    pthread_mutex_unlock(&e->lifecycle_lock);
+    if (deny) {
+        weft_set_error("weft_engine_dlopen(\"%s\"): engine is closing", path);
         return NULL;
     }
     pthread_mutex_lock(&e->op_lock);
@@ -859,7 +870,7 @@ void* weft_engine_dlopen(weft_engine* e, const char* path, int mode)
 
 void* weft_engine_dlsym(weft_engine* e, void* handle, const char* name)
 {
-    if (!e || !e->initialized) {
+    if (!e || (!e->initialized && !weft_in_active_frame())) {
         weft_set_error("weft_engine_dlsym: engine is not initialized");
         return NULL;
     }
@@ -872,6 +883,16 @@ void* weft_engine_dlsym(weft_engine* e, void* handle, const char* name)
         weft_set_error("weft_engine_dlsym(\"%s\"): no emulator context for current thread",
                        name);
         return NULL;
+    }
+    if (!weft_in_active_frame()) {
+        pthread_mutex_lock(&e->lifecycle_lock);
+        int deny = !e->initialized || e->callback_shutting_down;
+        pthread_mutex_unlock(&e->lifecycle_lock);
+        if (deny) {
+            weft_set_error("weft_engine_dlsym(handle=%p, \"%s\"): engine is "
+                           "closing", handle, name);
+            return NULL;
+        }
     }
     pthread_mutex_lock(&e->op_lock);
     void* ret = my_dlsym(emu, handle, (void*)name);
@@ -888,7 +909,7 @@ void* weft_engine_dlsym(weft_engine* e, void* handle, const char* name)
 
 int weft_engine_dlclose(weft_engine* e, void* handle)
 {
-    if (!e || !e->initialized) {
+    if (!e) {
         weft_set_error("weft_engine_dlclose: engine is not initialized");
         return WEFT_ERR_NOT_INIT;
     }
@@ -896,29 +917,50 @@ int weft_engine_dlclose(weft_engine* e, void* handle)
         weft_set_error("weft_engine_dlclose: NULL library handle");
         return WEFT_ERR_INVALID;
     }
+    if (!e->initialized && !weft_in_active_frame()) {
+        weft_set_error("weft_engine_dlclose: engine is not initialized");
+        return WEFT_ERR_NOT_INIT;
+    }
     x64emu_t* emu = ensure_emu(e);
     if (!emu) {
         weft_set_error("weft_engine_dlclose(handle=%p): no emulator context for current thread",
                        handle);
         return WEFT_ERR_NOT_INIT;
     }
-    /* Other threads must finish guest execution and run their own TLS
-     * destructors before this DSO can be unmapped. */
-    weft_thread_wait_quiescent(my_context, e->generation, 1, 2000);
-    /* Finish current-thread TLS destructors owned by this guest ELF before
-     * dlclose unmaps it (public weft_unload loader teardown calls this path;
-     * weft_engine_cleanup later drains remaining TLS/atexit lists). */
-    {
-        linkmap_t* lm = NULL;
-        if (my_dlinfo(emu, handle, RTLD_DI_LINKMAP, &lm) == 0 &&
-            lm != NULL && lm->l_lib != NULL) {
-            elfheader_t* elf = GetElf(lm->l_lib);
-            if (elf != NULL)
-                CallThreadCleanupForElf(emu, elf);
-        }
-    }
+    /* Only execute current-thread TLS destructors for ELFs that this close
+     * will actually unmap (final handle close, not NODELETE/gnu-unique/
+     * still-referenced dependency). Any helper error is fail-closed: never
+     * call my_dlclose unless the final-unload set was computed successfully. */
     pthread_mutex_lock(&e->op_lock);
+    elfheader_t** unload_elfs = NULL;
+    int nelfs = 0;
+    library_t** unload_libs = NULL;
+    int nlibs = 0;
+    int frc = weft_dlclose_final_targets(emu, handle, &unload_elfs, &nelfs,
+                                         &unload_libs, &nlibs);
+    pthread_mutex_unlock(&e->op_lock);
+    box_free(unload_libs);
+    unload_libs = NULL;
+    if (frc != 0) {
+        box_free(unload_elfs);
+        if (frc == -1)
+            weft_set_error("weft_engine_dlclose(handle=%p): invalid handle",
+                           handle);
+        else
+            weft_set_error("weft_engine_dlclose(handle=%p): cannot compute "
+                           "unload target set (out of memory)", handle);
+        return frc == -1 ? WEFT_ERR_INVALID : WEFT_ERR_NOMEM;
+    }
+    /* Run fini/TLS callbacks and my_dlclose outside op_lock so legal
+     * re-entrant loader operations cannot deadlock. */
+    weft_teardown_depth++;
+    for (int i = 0; i < nelfs; ++i) {
+        if (unload_elfs[i] != NULL)
+            CallThreadCleanupForElf(emu, unload_elfs[i]);
+    }
     int ret = my_dlclose(emu, handle);
+    weft_teardown_depth--;
+    box_free(unload_elfs);
     if (ret) {
         char* err = my_dlerror(emu);
         weft_set_error("weft_engine_dlclose(handle=%p) failed: %s", handle,
@@ -926,7 +968,6 @@ int weft_engine_dlclose(weft_engine* e, void* handle)
     } else {
         weft_clear_error();
     }
-    pthread_mutex_unlock(&e->op_lock);
     return ret ? WEFT_ERR_INVALID : WEFT_OK;
 }
 
@@ -935,6 +976,60 @@ int weft_engine_dlinfo(weft_engine* e, void* handle, int req, void* arg)
     if (!e || !e->initialized) {
         weft_set_error("weft_engine_dlinfo: engine is not initialized");
         return WEFT_ERR_NOT_INIT;
+    }
+    if (req == (int)WEFT_ENGINE_PROTOCOL_FIND_OWNER) {
+        weft_engine_find_owner_request* fr =
+            (weft_engine_find_owner_request*)arg;
+        if (!handle || !fr || !fr->entry) {
+            weft_set_error("weft_engine_dlinfo(req=FIND_OWNER): invalid "
+                           "entry/request");
+            return WEFT_ERR_INVALID;
+        }
+        if (!weft_engine_protocol_header_valid(&fr->header, sizeof(*fr))) {
+            weft_set_error("weft_engine_dlinfo(req=FIND_OWNER): invalid "
+                           "protocol header (struct_size=%u version=%u)",
+                           (unsigned)fr->header.struct_size,
+                           (unsigned)fr->header.protocol_version);
+            return WEFT_ERR_INVALID;
+        }
+        x64emu_t* emu = ensure_emu(e);
+        if (!emu) {
+            weft_set_error("weft_engine_dlinfo(req=FIND_OWNER): no emulator "
+                           "context for current thread");
+            return WEFT_ERR_NOT_INIT;
+        }
+        pthread_mutex_lock(&e->op_lock);
+        void* owner = NULL;
+        int retained = 0;
+        int orc = weft_find_owner_handle_for_addr_ex(
+            emu, (void*)fr->entry, NULL, &owner, &retained);
+        pthread_mutex_unlock(&e->op_lock);
+        if (orc == -2) {
+            weft_set_error("weft_engine_dlinfo(req=FIND_OWNER): entry %p "
+                           "belongs to an unloading library", fr->entry);
+            return WEFT_ERR_BUSY;
+        }
+        if (orc == -3) {
+            weft_set_error("weft_engine_dlinfo(req=FIND_OWNER): entry %p is "
+                           "not in any mapped ELF or host symbol", fr->entry);
+            return WEFT_ERR_NOT_FOUND;
+        }
+        if (orc == -4) {
+            weft_set_error("weft_engine_dlinfo(req=FIND_OWNER): entry %p "
+                           "has no live owning handle", fr->entry);
+            return WEFT_ERR_NOT_FOUND;
+        }
+        if (orc != 0) {
+            weft_set_error("weft_engine_dlinfo(req=FIND_OWNER): cannot locate "
+                           "owner of entry %p", fr->entry);
+            return WEFT_ERR_INVALID;
+        }
+        fr->owner = owner;
+        fr->result_flags = retained
+                               ? WEFT_ENGINE_FIND_OWNER_RESULT_RETAINED
+                               : 0u;
+        weft_clear_error();
+        return WEFT_OK;
     }
     if (!handle) {
         weft_set_error("weft_engine_dlinfo(req=%d): NULL library handle", req);
@@ -1538,16 +1633,8 @@ static int weft_prepare_guest_frame(x64emu_t* emu, const weft_guest_regs* regs,
     return WEFT_OK;
 }
 
-static void weft_engine_call_leave(weft_engine* e)
-{
-    pthread_mutex_lock(&e->lifecycle_lock);
-    if (e->active_calls > 0)
-        e->active_calls--;
-    pthread_cond_broadcast(&e->lifecycle_cond);
-    pthread_mutex_unlock(&e->lifecycle_lock);
-}
-
-int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
+static int weft_engine_call_internal(weft_engine* e, void* entry,
+                                     weft_guest_regs* regs)
 {
     if (!e) {
         weft_set_error("weft engine is not initialized");
@@ -1563,24 +1650,24 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
         weft_set_error("NULL guest entry address");
         return WEFT_ERR_INVALID;
     }
+    int in_frame = weft_in_active_frame();
     pthread_mutex_lock(&e->lifecycle_lock);
-    if (!e->initialized || e->callback_shutting_down) {
-        pthread_mutex_unlock(&e->lifecycle_lock);
-        weft_set_error("weft engine is not initialized");
+    int reject = in_frame ? (!e->context || !my_context)
+                          : (!e->initialized || e->callback_shutting_down ||
+                             !e->context || !my_context);
+    pthread_mutex_unlock(&e->lifecycle_lock);
+    if (reject) {
+        weft_set_error("weft engine is not initialized or is closing");
         return WEFT_ERR_NOT_INIT;
     }
-    e->active_calls++;
-    pthread_mutex_unlock(&e->lifecycle_lock);
     x64emu_t* emu = ensure_emu(e);
     if (!emu) {
         weft_set_error("no emulator context for current thread");
-        weft_engine_call_leave(e);
         return WEFT_ERR_NOT_INIT;
     }
     if (!weft_engine_emu_context_valid(e, emu)) {
         weft_set_error("weft_engine_call: emulator context/generation "
                        "mismatch at entry");
-        weft_engine_call_leave(e);
         return WEFT_ERR_NOT_INIT;
     }
 
@@ -1598,7 +1685,6 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
     if (prep_rc != WEFT_OK) {
         weft_emu_state_restore(emu, &saved, nested);
         weft_call_depth--;
-        weft_engine_call_leave(e);
         return prep_rc;
     }
 
@@ -1635,7 +1721,6 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
         weft_call_depth--;
         weft_set_error("weft_engine_call: emulator context/generation "
                        "mismatch before guest entry");
-        weft_engine_call_leave(e);
         return WEFT_ERR_NOT_INIT;
     }
     weft_clear_error();
@@ -1737,8 +1822,12 @@ int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
                       ? WEFT_ERR_UNSUPPORTED
                       : WEFT_ERR_INVALID;
     }
-    weft_engine_call_leave(e);
     return call_rc;
+}
+
+int weft_engine_call(weft_engine* e, void* entry, weft_guest_regs* regs)
+{
+    return weft_engine_call_internal(e, entry, regs);
 }
 
 static void weft_callback_fill_regs(x64emu_t* emu, weft_guest_regs* r)
@@ -1889,9 +1978,9 @@ static void weft_callback_zero_return(x64emu_t* emu, const char* signature)
         x->q[0] = 0;
         x->q[1] = 0;
     }
-    /* Failure/tombstone path for an x87 ('D' or x87-class aggregate) return
-     * must still supply a zero ST(0) value and maintain the x87 return stack
-     * slot, otherwise the guest observes its pre-call ST(0) residue. */
+    /* Failure path for an x87 ('D' or x87-class aggregate) return must still
+     * supply a zero ST(0) value and maintain the x87 return stack slot,
+     * otherwise the guest observes its pre-call ST(0) residue. */
     if (weft_signature_returns_x87(signature)) {
         unsigned char zero[16];
         memset(zero, 0, sizeof(zero));
@@ -1915,27 +2004,6 @@ static void weft_callback_write_return(x64emu_t* emu,
         weft_callback_write_x87_return(emu, x87_ret);
 }
 
-static int weft_callback_enter(weft_engine* e)
-{
-    int entered = 0;
-    pthread_mutex_lock(&e->lifecycle_lock);
-    if (!e->callback_shutting_down) {
-        e->active_callbacks++;
-        entered = 1;
-    }
-    pthread_mutex_unlock(&e->lifecycle_lock);
-    return entered;
-}
-
-static void weft_callback_leave(weft_engine* e)
-{
-    pthread_mutex_lock(&e->lifecycle_lock);
-    if (e->active_callbacks > 0)
-        e->active_callbacks--;
-    pthread_cond_broadcast(&e->lifecycle_cond);
-    pthread_mutex_unlock(&e->lifecycle_lock);
-}
-
 static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc);
 
 static int weft_callback_token_in_use_locked(weft_engine* e, uint32_t token,
@@ -1955,28 +2023,15 @@ static int weft_callback_token_in_use_locked(weft_engine* e, uint32_t token,
 static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
 {
     weft_callback_entry_t* rec = (weft_callback_entry_t*)fnc;
-    if (!emu || !rec || !rec->engine)
+    weft_engine* e = rec ? __atomic_load_n(&rec->engine, __ATOMIC_ACQUIRE)
+                         : NULL;
+    /* Minimal internal null check only. Unregistering removes and frees the
+     * record; calling a stale bridge pointer afterwards is caller UB (the
+     * box64 alternate mapping cannot be removed, see addAlternate note in
+     * weft_engine_make_callback_bridge). */
+    if (!emu || !rec || !e)
         return;
-    weft_engine* e = rec->engine;
-    if (!weft_callback_enter(e)) {
-        weft_callback_zero_return(emu, rec->signature);
-        weft_set_error("weft_engine_callback_bridge: engine is shutting down "
-                       "(host entry %p, signature \"%s\")",
-                       rec->host_entry, rec->signature);
-        return;
-    }
     uint32_t token = __atomic_load_n(&rec->token, __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&rec->valid, __ATOMIC_ACQUIRE)) {
-        weft_callback_zero_return(emu, rec->signature);
-        weft_set_error("weft_engine_callback_bridge: host entry %p (\"%s\", "
-                       "token %u) is tombstoned/unregistered",
-                       rec->host_entry, rec->signature, (unsigned)token);
-        printf_log(LOG_NONE,
-                   "weft-engine: callback bridge for %p (\"%s\", token %u) is "
-                   "tombstoned/unregistered\n",
-                   rec->host_entry, rec->signature, (unsigned)token);
-        goto out;
-    }
     weft_engine_callback_dispatch_fn dispatch =
         __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE);
     if (dispatch) {
@@ -1995,7 +2050,7 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
                           sizeof(errbuf));
         if (rc == WEFT_OK) {
             weft_callback_write_return(emu, &out_regs, x87_ret, flags);
-            goto out;
+            return;
         }
         weft_callback_zero_return(emu, rec->signature);
         weft_set_error("weft_engine_callback_bridge: dispatch failed for host "
@@ -2007,11 +2062,11 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
                    "(\"%s\", token %u): %s (rc=%d)\n",
                    rec->host_entry, rec->signature, (unsigned)token,
                    errbuf[0] ? errbuf : "unknown error", rc);
-        goto out;
+        return;
     }
     if (weft_callback_signature_whitelisted(rec->signature)) {
         weft_callback_call_whitelisted(emu, rec->host_entry, rec->signature);
-        goto out;
+        return;
     }
     weft_callback_zero_return(emu, rec->signature);
     weft_set_error("weft_engine_callback_bridge: no callback dispatcher "
@@ -2021,8 +2076,6 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
                "weft-engine: callback bridge has no dispatcher for signature "
                "\"%s\" (host entry %p)\n",
                rec->signature, rec->host_entry);
-out:
-    weft_callback_leave(e);
 }
 
 void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
@@ -2058,48 +2111,28 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
     for (weft_callback_entry_t* it = e->callbacks; it; it = it->next) {
         if (it->host_entry == host_entry) {
             if (strcmp(it->signature, signature) != 0) {
-                int active = __atomic_load_n(&it->valid, __ATOMIC_ACQUIRE);
                 weft_set_error(
                     "weft_engine_make_callback_bridge: host entry %p already "
-                    "%s with signature \"%s\" (conflicts with \"%s\")",
-                    host_entry, active ? "bridged" : "tombstoned", it->signature,
-                    signature);
+                    "bridged with signature \"%s\" (conflicts with \"%s\")",
+                    host_entry, it->signature, signature);
                 pthread_mutex_unlock(&e->op_lock);
                 return NULL;
             }
-            if (__atomic_load_n(&it->valid, __ATOMIC_ACQUIRE)) {
-                /* Alias registration / alias unregister retarget: keep the
-                 * same engine bridge brick but let its dispatch token point
-                 * at the currently active registry alias entry. */
-                if (token != 0 &&
-                    token != __atomic_load_n(&it->token, __ATOMIC_ACQUIRE)) {
-                    if (weft_callback_token_in_use_locked(e, token, it)) {
-                        pthread_mutex_unlock(&e->op_lock);
-                        weft_set_error(
-                            "weft_engine_make_callback_bridge: token %u is "
-                            "already used by another callback bridge",
-                            (unsigned)token);
-                        return NULL;
-                    }
-                    __atomic_store_n(&it->token, token, __ATOMIC_RELEASE);
+            /* Alias registration / alias unregister retarget: keep the same
+             * active engine bridge brick but let its dispatch token point at
+             * the currently active registry alias entry. */
+            if (token != 0 &&
+                token != __atomic_load_n(&it->token, __ATOMIC_ACQUIRE)) {
+                if (weft_callback_token_in_use_locked(e, token, it)) {
+                    pthread_mutex_unlock(&e->op_lock);
+                    weft_set_error(
+                        "weft_engine_make_callback_bridge: token %u is "
+                        "already used by another callback bridge",
+                        (unsigned)token);
+                    return NULL;
                 }
-                void* existing = (void*)it->bridge;
-                pthread_mutex_unlock(&e->op_lock);
-                weft_clear_error();
-                return existing;
+                __atomic_store_n(&it->token, token, __ATOMIC_RELEASE);
             }
-            /* Tombstoned record: reactivate the same bridge brick with the
-             * new token; the alternate mapping cannot be replaced, so only
-             * the same host entry + signature can be reused. */
-            if (weft_callback_token_in_use_locked(e, token, it)) {
-                pthread_mutex_unlock(&e->op_lock);
-                weft_set_error("weft_engine_make_callback_bridge: token %u is "
-                               "already used by another callback bridge",
-                               (unsigned)token);
-                return NULL;
-            }
-            __atomic_store_n(&it->token, token, __ATOMIC_RELEASE);
-            __atomic_store_n(&it->valid, 1, __ATOMIC_RELEASE);
             void* existing = (void*)it->bridge;
             pthread_mutex_unlock(&e->op_lock);
             weft_clear_error();
@@ -2131,7 +2164,6 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
     ne->engine = e;
     ne->host_entry = (void*)host_entry;
     ne->token = token;
-    ne->valid = 1;
     uintptr_t br = AddBridge(my_context->system,
                              weft_engine_callback_bridge_wrapper, ne, 0,
                              ne->signature);
@@ -2143,6 +2175,16 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
                        "signature \"%s\"", host_entry, signature);
         return NULL;
     }
+    /* Limitation: box64's addAlternate() has no delete and ignores duplicate
+     * host_entry keys. When an earlier callback record is invalidated and
+     * freed, its bridge brick and the alternate mapping host_entry -> old
+     * brick remain in box64's process-global alternate table. Re-registering
+     * the same host_entry + signature allocates a new brick and returns it to
+     * the registry, but guest code that later resolves or dispatches the raw
+     * host_entry may still be routed to the stale old brick whose record has
+     * already been freed; invoking that stale bridge is caller UB. The
+     * residual mapping is an implementation-layer limitation, not a guarantee
+     * that the old bridge remains callable. */
     addAlternate((void*)host_entry, (void*)br);
     ne->bridge = br;
     ne->next = e->callbacks;
@@ -2188,10 +2230,17 @@ int weft_engine_invalidate_callback_bridge(weft_engine* e,
         return WEFT_ERR_INVALID;
     }
     pthread_mutex_lock(&e->op_lock);
-    for (weft_callback_entry_t* it = e->callbacks; it; it = it->next) {
+    for (weft_callback_entry_t** link = &e->callbacks; *link;
+         link = &(*link)->next) {
+        weft_callback_entry_t* it = *link;
         if (it->host_entry == host_entry &&
             strcmp(it->signature, signature) == 0) {
-            __atomic_store_n(&it->valid, 0, __ATOMIC_RELEASE);
+            /* Remove and free the record instead of keeping a permanent
+             * tombstone / reactivation slot. Old bridge pointers become
+             * invalid (caller UB), matching transparent bridge lifetime. */
+            *link = it->next;
+            box_free(it->signature);
+            box_free(it);
             pthread_mutex_unlock(&e->op_lock);
             weft_clear_error();
             return WEFT_OK;

@@ -25,6 +25,23 @@ box64context_t* GetLibrarianContext(lib_t* maplib);
 kh_mapsymbols_t* GetGlobalData(lib_t* maplib);
 void lockLibLoader(void);
 void unlockLibLoader(void);
+/* Temporarily release all recursive lib-loader locks held by this thread so a
+ * guest fini/TLS callback can perform loader operations (dlsym/dlopen) without
+ * deadlocking other threads. Returns the previous depth for reacquisition. */
+int weft_libloader_release_for_callback(void);
+void weft_libloader_reacquire_after_callback(int depth);
+/* Teardown isolation: paths/ELFs marked unloading reject new dlopen/symbol
+ * resolution and global stubs while fini/TLS callbacks run with the lib-loader
+ * lock temporarily released. */
+int weft_is_unloading_path(const char* path);
+int weft_dlclose_final_targets(x64emu_t* emu, void* handle,
+                               elfheader_t*** out_elfs, int* out_nelfs,
+                               library_t*** out_libs, int* out_nlibs);
+int weft_find_owner_handle_for_addr(x64emu_t* emu, void* addr, void** out_handle);
+int weft_find_owner_handle_for_addr_ex(x64emu_t* emu, void* addr,
+                                       void* exclude_handle,
+                                       void** out_handle,
+                                       int* out_retained);
 int AddNeededLib(lib_t* maplib, int local, int bindnow, int deepbind, needed_libs_t* needed, elfheader_t* verneeded, box64context_t* box64, x64emu_t* emu); // 0=success, 1=error
 void RemoveNeededLib(lib_t* maplib, int local, needed_libs_t* needed, box64context_t* box64, x64emu_t* emu);
 library_t* GetLibMapLib(lib_t* maplib, const char* name);

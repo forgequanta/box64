@@ -39,43 +39,14 @@ const char* libpthreadName = "libpthread.so.0";
 //    return 0;   // faking success
 //}
 
-static void* atfork_callback_owner(void* prepare, void* parent, void* child)
-{
-    if(!my_context)
-        return NULL;
-    if(prepare) {
-        elfheader_t* h = FindElfAddress(my_context, (uintptr_t)prepare);
-        if(h)
-            return h;
-    }
-    if(parent) {
-        elfheader_t* h = FindElfAddress(my_context, (uintptr_t)parent);
-        if(h)
-            return h;
-    }
-    if(child) {
-        elfheader_t* h = FindElfAddress(my_context, (uintptr_t)child);
-        if(h)
-            return h;
-    }
-    return NULL;
-}
+extern int weft_atfork_add(void* prepare, void* parent, void* child, void* handle);
 
 EXPORT int32_t my_pthread_atfork(x64emu_t *emu, void* prepare, void* parent, void* child)
 {
     (void)emu;
     // this is partly incorrect, because the emulated functions should be executed by actual fork and not by my_atfork...
-    if(my_context->atfork_sz==my_context->atfork_cap) {
-        my_context->atfork_cap += 4;
-        my_context->atforks = (atfork_fnc_t*)box_realloc(my_context->atforks, my_context->atfork_cap*sizeof(atfork_fnc_t));
-    }
-    int i = my_context->atfork_sz++;
-    my_context->atforks[i].prepare = (uintptr_t)prepare;
-    my_context->atforks[i].parent = (uintptr_t)parent;
-    my_context->atforks[i].child = (uintptr_t)child;
-    my_context->atforks[i].handle = atfork_callback_owner(prepare, parent, child);
-    
-    return 0;
+    // Owner resolution happens under the atfork table lock inside weft_atfork_add().
+    return weft_atfork_add(prepare, parent, child, NULL) < 0 ? ENOMEM : 0;
 }
 EXPORT int32_t my___pthread_atfork(x64emu_t *emu, void* prepare, void* parent, void* child) __attribute__((alias("my_pthread_atfork")));
 

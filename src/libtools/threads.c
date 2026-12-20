@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <setjmp.h>
+#include <time.h>
 
 #include "x64_signals.h"
 #include "os.h"
@@ -201,11 +202,6 @@ void weft_thread_reset_after_fork(void)
 #endif
 }
 
-/* Supported guest-visible pthread stack size ceiling (aligned with the
- * runtime guest_stack_size upper bound). Kept well below INT_MAX because
- * x64emu_t stores size_stack as int. */
-#define WEFT_PTHREAD_STACK_MAX ((size_t)1024u * 1024u * 1024u)
-
 static void* weft_alloc_guarded_stack(size_t requested, int is32bits, size_t* out_total)
 {
     size_t page = box64_pagesize ? box64_pagesize : 4096;
@@ -258,6 +254,11 @@ typedef struct weft_thread_node_s {
     x64emu_t* emu;
     box64context_t* context;
     uint64_t generation;
+    /* Set by emuthread_destroy on the owning thread before running guest TLS
+     * destructors so concurrent cleanup does not free the same emu/node. */
+    int destroying;
+    /* Node is kept (with emu detached) after engine cleanup while the owning
+     * host thread remains alive so its TLS pointer never becomes stale. */
 } weft_thread_node_t;
 
 static pthread_mutex_t g_thread_reg_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -267,7 +268,26 @@ static uint64_t g_thread_active_generation = 0;
 
 static void weft_thread_registry_after_fork(void)
 {
+    emuthread_t* current = NULL;
+    weft_thread_node_t** link;
+    if (thread_key_ready)
+        current = (emuthread_t*)pthread_getspecific(thread_key);
     pthread_mutex_init(&g_thread_reg_lock, NULL);
+    /* Vanished threads cannot run cleanup in the child. Drop their nodes
+     * without allocating/freeing (locks held at fork point may belong to
+     * vanished threads); their TLS state is unreachable. */
+    link = &g_thread_nodes;
+    while (*link) {
+        weft_thread_node_t* node = *link;
+        if (!current || node->et != current) {
+            *link = node->next;
+            if (node->et)
+                node->et->emu = NULL;
+            continue;
+        }
+        node->destroying = 0;
+        link = &node->next;
+    }
 }
 
 static weft_thread_node_t* weft_node_find_et_locked(emuthread_t* et)
@@ -280,12 +300,14 @@ static weft_thread_node_t* weft_node_find_et_locked(emuthread_t* et)
     return NULL;
 }
 
-static void weft_thread_node_register(emuthread_t* et, x64emu_t* emu)
+static int weft_thread_node_register_ex(emuthread_t* et, x64emu_t* emu)
 {
     weft_thread_node_t* node;
+    box64context_t* context;
     if (!et)
-        return;
+        return 0;
     pthread_mutex_lock(&g_thread_reg_lock);
+    context = emu ? emu->context : g_thread_active_context;
     node = weft_node_find_et_locked(et);
     if (!node) {
         node = (weft_thread_node_t*)box_calloc(1, sizeof(*node));
@@ -296,38 +318,51 @@ static void weft_thread_node_register(emuthread_t* et, x64emu_t* emu)
         }
     }
     if (node) {
+        node->et = et;
         node->emu = emu;
-        node->context = emu ? emu->context : g_thread_active_context;
+        node->context = context;
         node->generation = g_thread_active_generation;
+        node->destroying = 0;
     }
     pthread_mutex_unlock(&g_thread_reg_lock);
+    return node != NULL;
 }
 
-static int weft_thread_node_take_for_destroy(emuthread_t* et,
-                                             x64emu_t** out_emu)
+static void weft_thread_node_register(emuthread_t* et, x64emu_t* emu)
 {
-    weft_thread_node_t** link;
-    weft_thread_node_t* node;
-    *out_emu = NULL;
-    if (!et)
-        return 0;
-    pthread_mutex_lock(&g_thread_reg_lock);
-    link = &g_thread_nodes;
+    (void)weft_thread_node_register_ex(et, emu);
+}
+
+static void weft_thread_node_unlink_locked(weft_thread_node_t* target)
+{
+    weft_thread_node_t** link = &g_thread_nodes;
     while (*link) {
-        node = *link;
-        if (node->et == et) {
-            *link = node->next;
-            *out_emu = et->emu;
-            et->emu = NULL;
-            node->emu = NULL;
-            pthread_mutex_unlock(&g_thread_reg_lock);
-            box_free(node);
-            return 1;
+        if (*link == target) {
+            *link = target->next;
+            return;
         }
-        link = &node->next;
+        link = &(*link)->next;
+    }
+}
+
+/* Used only for a failed pthread_create in my_pthread_create/
+ * my_prepare_thread where no worker thread ever observed this et. */
+static void weft_thread_node_unregister_rollback(emuthread_t* et)
+{
+    weft_thread_node_t* node;
+    if (!et)
+        return;
+    pthread_mutex_lock(&g_thread_reg_lock);
+    node = weft_node_find_et_locked(et);
+    if (node) {
+        weft_thread_node_unlink_locked(node);
+        node->et = NULL;
+        node->emu = NULL;
+        et->emu = NULL;
     }
     pthread_mutex_unlock(&g_thread_reg_lock);
-    return 0;
+    if (node)
+        box_free(node);
 }
 
 static int weft_thread_emu_matches_locked(x64emu_t* emu,
@@ -364,65 +399,59 @@ void weft_thread_context_begin(box64context_t* context, uint64_t generation)
     pthread_mutex_unlock(&g_thread_reg_lock);
 }
 
-static void weft_thread_detach_nodes(box64context_t* context,
-                                     uint64_t generation,
-                                     emuthread_t* skip_et,
-                                     int run_guest_cleanup)
+static int weft_node_matches_locked(const weft_thread_node_t* node,
+                                    box64context_t* context,
+                                    uint64_t generation)
 {
-    for (;;) {
-        weft_thread_node_t** link;
-        weft_thread_node_t* node = NULL;
-        x64emu_t* emu = NULL;
-        emuthread_t* et = NULL;
-        pthread_mutex_lock(&g_thread_reg_lock);
-        link = &g_thread_nodes;
-        while (*link) {
-            weft_thread_node_t* n = *link;
-            if (n->context == context &&
-                (generation == 0 || n->generation == generation) &&
-                n->et != skip_et) {
-                *link = n->next;
-                node = n;
-                et = n->et;
-                emu = et ? et->emu : NULL;
-                if (et)
-                    et->emu = NULL;
-                node->emu = NULL;
-                break;
-            }
-            link = &n->next;
-        }
-        pthread_mutex_unlock(&g_thread_reg_lock);
-        if (!node)
-            break;
-        if (emu) {
-            /* Run this thread's guest TLS destructors while DSO mappings are
-             * still present when the caller is quiescing before dlclose. */
-            if (run_guest_cleanup)
-                CallThreadCleanup(emu);
-            else if (emu->cleanups) {
-                box_free(emu->cleanups);
-                emu->cleanups = NULL;
-                emu->clean_sz = 0;
-                emu->clean_cap = 0;
-            }
-            FreeX64Emu(&emu);
-        }
-        if (et)
-            box_free(et);
-        box_free(node);
-    }
+    return node->context == context &&
+           (generation == 0 || node->generation == generation);
 }
 
-/* Quiesce/cleanup every other live host thread's emu while my_context and its
- * DSO mappings are still valid. The current thread's emu is skipped so the
- * caller can run its own TLS cleanup/all-cleanup with a valid emu. */
-void weft_thread_cleanup_others(box64context_t* context, uint64_t generation)
+/* Detach/free all nodes belonging to context/generation in fixed-size stack
+ * batches (the teardown path cannot fail on allocation). The caller guarantees
+ * no concurrent valid guest use at final unload; destroy-in-progress nodes are
+ * skipped and owned by their exiting thread. */
+static void weft_thread_detach_nodes(box64context_t* context,
+                                     uint64_t generation,
+                                     emuthread_t* skip_et)
 {
-    emuthread_t* current = NULL;
-    if (thread_key_ready)
-        current = (emuthread_t*)pthread_getspecific(thread_key);
-    weft_thread_detach_nodes(context, generation, current, 1);
+    pthread_mutex_lock(&g_thread_reg_lock);
+    for (;;) {
+        x64emu_t* batch[32];
+        size_t nbatch = 0;
+        int more = 0;
+        for (weft_thread_node_t* n = g_thread_nodes; n; n = n->next) {
+            if (!weft_node_matches_locked(n, context, generation))
+                continue;
+            if (skip_et && n->et == skip_et)
+                continue;
+            if (n->destroying)
+                continue;
+            if (n->emu && nbatch == sizeof(batch) / sizeof(batch[0])) {
+                more = 1;
+                break;
+            }
+            if (n->emu)
+                batch[nbatch++] = n->emu;
+            n->emu = NULL;
+            n->context = NULL;
+            n->generation = 0;
+            n->destroying = 0;
+            if (n->et)
+                n->et->emu = NULL;
+        }
+        pthread_mutex_unlock(&g_thread_reg_lock);
+        for (size_t i = 0; i < nbatch; ++i) {
+            x64emu_t* emu = batch[i];
+            if (!emu)
+                continue;
+            CallThreadCleanupDiscard(emu);
+            FreeX64Emu(&emu);
+        }
+        if (!more)
+            break;
+        pthread_mutex_lock(&g_thread_reg_lock);
+    }
 }
 
 void weft_thread_context_end(box64context_t* context, uint64_t generation)
@@ -436,31 +465,53 @@ void weft_thread_context_end(box64context_t* context, uint64_t generation)
         current = (emuthread_t*)pthread_getspecific(thread_key);
     /* Engine cleanup already ran guest TLS cleanup before closing DSOs; do
      * not execute detached guest code after dlclose from this path. */
-    weft_thread_detach_nodes(context, generation, current, 0);
+    weft_thread_detach_nodes(context, generation, current);
 }
 
 void emuthread_destroy(void* p)
 {
 	emuthread_t *et = (emuthread_t*)p;
 	x64emu_t* emu = NULL;
+	weft_thread_node_t* node = NULL;
 	if(!et)
 		return;
-	/* If the registry no longer owns this et, engine cleanup already freed
-	 * it (and its emu); do not dereference the stale pointer. */
-	if(!weft_thread_node_take_for_destroy(et, &emu))
+	/* Find and mark the node while it stays in the registry: engine cleanup
+	 * must wait until our guest TLS destructors and emu free complete. If no
+	 * node owns this pointer it was already retired/cleaned (do not
+	 * dereference the stale pointer). */
+	pthread_mutex_lock(&g_thread_reg_lock);
+	node = weft_node_find_et_locked(et);
+	if (!node || node->destroying) {
+		pthread_mutex_unlock(&g_thread_reg_lock);
 		return;
+	}
+	node->destroying = 1;
+	emu = et->emu;
+	node->emu = emu;
+	pthread_mutex_unlock(&g_thread_reg_lock);
 	#ifdef BOX32
 	if(et->is32bits && !et->join && et->fnc)
 		to_hash_d(et->self);
 	#endif
 	if(emu) {
 		CallThreadCleanup(emu);
+	}
+	pthread_mutex_lock(&g_thread_reg_lock);
+	et->emu = NULL;
+	node->emu = NULL;
+	node->et = NULL;
+	pthread_mutex_unlock(&g_thread_reg_lock);
+	if(emu) {
 		FreeX64Emu(&emu);
 	}
 	#ifdef BAD_PKILL
 	del_thread((void*)et->self);
 	#endif
 	box_free(et);
+	pthread_mutex_lock(&g_thread_reg_lock);
+	weft_thread_node_unlink_locked(node);
+	pthread_mutex_unlock(&g_thread_reg_lock);
+	box_free(node);
 }
 
 static void emuthread_cancel(void* p)
@@ -500,8 +551,10 @@ void thread_set_emu(x64emu_t* emu)
 		return;
 	emuthread_t *et = (emuthread_t*)pthread_getspecific(thread_key);
 	if(!emu) {
-		if(et) emuthread_destroy(et);
+		/* Clear TLS before running the destructor so it cannot observe or
+		 * re-enter a stale et pointer. */
 		pthread_setspecific(thread_key, NULL);
+		if(et) emuthread_destroy(et);
 		return;
 	}
 	if(!et) {
@@ -626,6 +679,7 @@ static void* pthread_routine(void* p)
 		if(t) {
 			// not sure how this could happens
 			printf_log(LOG_INFO, "Clean of an existing ET for Thread %04d\n", GetTID());
+			pthread_setspecific(thread_key, NULL);
 			emuthread_destroy(t);
 		}
 	}
@@ -695,12 +749,13 @@ EXPORT int my_pthread_attr_setstack(x64emu_t* emu, void* attr, void* stackaddr, 
 	(void)emu;
 	if(stacksize > WEFT_PTHREAD_STACK_MAX)
 		return EINVAL;
-	AddStackSize((uintptr_t)attr, stackaddr, stacksize);
 	//Don't call actual setstack...
 	//return pthread_attr_setstack(attr, stackaddr, stacksize);
 	PTHREAD_ATTR_ALIGN(attr);
 	int ret = pthread_attr_setstacksize(PTHREAD_ATTR(attr), stacksize);
 	PTHREAD_ATTR_UNALIGN(attr);
+	if(ret == 0)
+		AddStackSize((uintptr_t)attr, stackaddr, stacksize);
 	return ret;
 }
 
@@ -942,8 +997,8 @@ EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_rou
 			return EINVAL;
 		stacksize = (size_t)my_context->stacksz;
 	}
-	void* attr_stack;
-	size_t attr_stacksize;
+	void* attr_stack = NULL;
+	size_t attr_stacksize = 0;
 	int own;
 	void* stack = MAP_FAILED;
 	size_t emu_stacksize = stacksize;
@@ -983,6 +1038,13 @@ EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_rou
 	}
 
 	emuthread_t *et = (emuthread_t*)box_calloc(1, sizeof(emuthread_t));
+	if(!et) {
+		if(own && stack!=MAP_FAILED) {
+			munmap(stack, emu_stacksize);
+			freeProtection((uintptr_t)stack, emu_stacksize);
+		}
+		return EAGAIN;
+	}
     x64emu_t *emuthread = (stack!=MAP_FAILED) ? NewX64Emu(my_context, (uintptr_t)start_routine, (uintptr_t)stack, (int)emu_stacksize, own) : NULL;
 	if(!emuthread) {
 		if(own && stack!=MAP_FAILED) {
@@ -998,7 +1060,14 @@ EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_rou
 	et->fnc = (uintptr_t)start_routine;
 	et->arg = arg;
 	et->pthread_t_addr = t;
-	weft_thread_node_register(et, emuthread);
+	if(!weft_thread_node_register_ex(et, emuthread)) {
+		/* Registration allocation failed: do not publish a worker or leak
+		 * the emu/et/guarded stack. */
+		weft_thread_node_unregister_rollback(et);
+		FreeX64Emu(&emuthread);
+		box_free(et);
+		return EAGAIN;
+	}
 	#ifdef DYNAREC
 	if(BOX64ENV(dynarec)) {
 		// pre-creation of the JIT code for the entry point of the thread
@@ -1017,34 +1086,57 @@ EXPORT int my_pthread_create(x64emu_t *emu, void* t, void* attr, void* start_rou
 	int ret = pthread_create((pthread_t*)t, PTHREAD_ATTR(attr),
 		pthread_routine, et);
 	// no need too unalign for attr, it's const
+	if(ret != 0) {
+		/* Host thread creation failed: undo registry publication and release
+		 * the emu (which also unmaps an owned guarded stack) and et. */
+		weft_thread_node_unregister_rollback(et);
+		FreeX64Emu(&emuthread);
+		box_free(et);
+		return ret;
+	}
 	// publish the guest pthread_t before the new thread runs guest code
 	__atomic_store_n(&et->pthread_t_ready, 1, __ATOMIC_RELEASE);
-	return ret;
+	return 0;
 }
 
-void* my_prepare_thread(x64emu_t *emu, void* f, void* arg, int ssize, void** pet)
+void* my_prepare_thread(x64emu_t *emu, void* f, void* arg, size_t ssize, void** pet)
 {
-	if(ssize < 0 || (ssize > 0 && (size_t)ssize > WEFT_PTHREAD_STACK_MAX)) {
+	if(ssize > WEFT_PTHREAD_STACK_MAX) {
 		*pet = NULL;
 		errno = EINVAL;
 		return NULL;
 	}
-	size_t stacksize = (ssize)?(size_t)ssize:(size_t)(2*1024*1024);	//default stack size is 2Mo
-	if(!ssize && my_context && my_context->no_main_elf && my_context->stacksz)
+	size_t stacksize = ssize ? ssize : (size_t)(2*1024*1024);	//default stack size is 2Mo
+	if(!ssize && my_context && my_context->no_main_elf && my_context->stacksz) {
+		if(my_context->stacksz > WEFT_PTHREAD_STACK_MAX) {
+			*pet = NULL;
+			errno = EINVAL;
+			return NULL;
+		}
 		stacksize = my_context->stacksz;
+	}
 	size_t total = 0;
 	void* stack = weft_alloc_guarded_stack(stacksize, box64_is32bits, &total);
 	if(stack==MAP_FAILED) {
 		*pet = NULL;
+		errno = EAGAIN;
 		return NULL;
 	}
 	emuthread_t *et = (emuthread_t*)box_calloc(1, sizeof(emuthread_t));
+	if(!et) {
+		munmap(stack, total);
+		freeProtection((uintptr_t)stack, total);
+		*pet = NULL;
+		errno = ENOMEM;
+		return NULL;
+	}
 	x64emu_t *emuthread = NewX64Emu(emu->context, (uintptr_t)f, (uintptr_t)stack, (int)total, 1);
 	if(!emuthread) {
 		munmap(stack, total);
 		freeProtection((uintptr_t)stack, total);
 		box_free(et);
 		*pet = NULL;
+		errno = EAGAIN;
 		return NULL;
 	}
 	SetupX64Emu(emuthread, emu					);
@@ -1052,7 +1144,14 @@ void* my_prepare_thread(x64emu_t *emu, void* f, void* arg, int ssize, void** pet
 	et->emu = emuthread;
 	et->fnc = (uintptr_t)f;
 	et->arg = arg;
-	weft_thread_node_register(et, emuthread);
+	if(!weft_thread_node_register_ex(et, emuthread)) {
+		weft_thread_node_unregister_rollback(et);
+		FreeX64Emu(&emuthread);
+		box_free(et);
+		*pet = NULL;
+		errno = EAGAIN;
+		return NULL;
+	}
 	#ifdef DYNAREC
 	if(BOX64ENV(dynarec)) {
 		// pre-creation of the JIT code for the entry point of the thread
@@ -1866,14 +1965,34 @@ void fini_pthread_helper(box64context_t* context)
 	#endif
 	CleanStackSize(context);
 	clean_current_emuthread();
+	#ifdef BAD_PKILL
+	/* threads_alive is allocated from box64's custommem arena, which is
+	 * released with the context. Drop it before custommem teardown so a
+	 * retained TLS key / surviving host thread never touches stale arena. */
+	pthread_mutex_lock(&threads_mutex);
+	if(threads_alive) {
+		kh_destroy(threads, threads_alive);
+		threads_alive = NULL;
+	}
+	pthread_mutex_unlock(&threads_mutex);
+	#endif
 	/* Detach any remaining emuthreads bound to this context before releasing
-	 * the TLS key, then delete/reset the key so generations do not leak it. */
+	 * the TLS key. */
 	pthread_mutex_lock(&g_thread_reg_lock);
-	g_thread_active_context = NULL;
-	g_thread_active_generation = 0;
+	if (g_thread_active_context == context)
+		g_thread_active_context = NULL;
+	if (g_thread_active_context == NULL)
+		g_thread_active_generation = 0;
 	pthread_mutex_unlock(&g_thread_reg_lock);
-	weft_thread_detach_nodes(context, 0, NULL, 0);
-	if(thread_key_ready) {
+	weft_thread_detach_nodes(context, 0, NULL);
+	/* Only delete the pthread key when no live host thread still holds an et
+	 * in TLS. Long-lived pool threads keep the key across engine generations
+	 * so they can safely reuse their et node on reload and have their own
+	 * destructor run on exit (no stale/leaked key slots or ABA). */
+	pthread_mutex_lock(&g_thread_reg_lock);
+	int have_live_nodes = (g_thread_nodes != NULL);
+	pthread_mutex_unlock(&g_thread_reg_lock);
+	if(thread_key_ready && !have_live_nodes) {
 		pthread_key_t key = thread_key;
 		thread_key_ready = 0;
 		pthread_key_delete(key);

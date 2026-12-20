@@ -132,6 +132,7 @@ typedef struct elfheader_s {
     int         fini_done;
     int         refcnt;     // ref count for the elf
     int         gnuunique;  // set if contains some STB_GNU_UNIQUE binding, preventing dlclose to unload the lib
+    int         unloading;  // final unload committed; reject new loads/symbol resolutions
     int         dynamic_patched;
 
     char*       memory;     // char* and not void* to allow math on memory pointer

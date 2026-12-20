@@ -734,6 +734,10 @@ int my32_swapcontext(x64emu_t* emu, void* ucp1, void* ucp2);
 // this one is defined in elfloader.c
 int my32_dl_iterate_phdr(x64emu_t *emu, void* F, void *data);
 
+extern int weft_atfork_snapshot_take(atfork_fnc_t** out_entries, int* out_count);
+extern void weft_atfork_snapshot_free(atfork_fnc_t* entries);
+extern int weft_atfork_snapshot_install_in_child(atfork_fnc_t* entries, int count);
+
 pid_t EXPORT my32_fork(x64emu_t* emu)
 {
     #if 1
@@ -741,10 +745,16 @@ pid_t EXPORT my32_fork(x64emu_t* emu)
     emu->fork = 1;
     return 0;
     #else
+    atfork_fnc_t* atforks = NULL;
+    int atfork_count = 0;
+    if(!weft_atfork_snapshot_take(&atforks, &atfork_count)) {
+        errno = ENOMEM;
+        return -1;
+    }
     // execute atforks prepare functions, in reverse order
-    for (int i=my_context->atfork_sz-1; i>=0; --i)
-        if(my_context->atforks[i].prepare)
-            RunFunctionWithEmu(emu, 0, my_context->atforks[i].prepare, 0);
+    for (int i=atfork_count-1; i>=0; --i)
+        if(atforks[i].prepare)
+            RunFunctionWithEmu(emu, 0, atforks[i].prepare, 0);
     int type = emu->type;
     pid_t v;
     v = fork();
@@ -753,17 +763,22 @@ pid_t EXPORT my32_fork(x64emu_t* emu)
     if(v<0) {
         printf_log(LOG_NONE, "Warning, fork errored... (%d)\n", v);
         // error...
+        weft_atfork_snapshot_free(atforks);
     } else if(v>0) {
         // execute atforks parent functions
-        for (int i=0; i<my_context->atfork_sz; ++i)
-            if(my_context->atforks[i].parent)
-                RunFunctionWithEmu(emu, 0, my_context->atforks[i].parent, 0);
-
+        for (int i=0; i<atfork_count; ++i)
+            if(atforks[i].parent)
+                RunFunctionWithEmu(emu, 0, atforks[i].parent, 0);
+        weft_atfork_snapshot_free(atforks);
     } else /*if(v==0)*/ {
+        // Child: install separate mutable copy of stable snapshot; keep using
+        // the immutable snapshot for this fork's child callback loop.
+        (void)weft_atfork_snapshot_install_in_child(atforks, atfork_count);
         // execute atforks child functions
-        for (int i=0; i<my_context->atfork_sz; ++i)
-            if(my_context->atforks[i].child)
-                RunFunctionWithEmu(emu, 0, my_context->atforks[i].child, 0);
+        for (int i=0; i<atfork_count; ++i)
+            if(atforks[i].child)
+                RunFunctionWithEmu(emu, 0, atforks[i].child, 0);
+        weft_atfork_snapshot_free(atforks);
     }
     return v;
     #endif
@@ -2667,19 +2682,14 @@ EXPORT int my32_getgrgid_r(x64emu_t* emu, gid_t gid, struct i386_group *grp, cha
     return ret;
 }
 
+extern int weft_atfork_add(void* prepare, void* parent, void* child, void* handle);
+
 EXPORT int32_t my32___register_atfork(x64emu_t *emu, void* prepare, void* parent, void* child, void* handle)
 {
-    // this is partly incorrect, because the emulated funcionts should be executed by actual fork and not by my32_atfork...
-    if(my_context->atfork_sz==my_context->atfork_cap) {
-        my_context->atfork_cap += 4;
-        my_context->atforks = (atfork_fnc_t*)box_realloc(my_context->atforks, my_context->atfork_cap*sizeof(atfork_fnc_t));
-    }
-    int i = my_context->atfork_sz++;
-    my_context->atforks[i].prepare = (uintptr_t)prepare;
-    my_context->atforks[i].parent = (uintptr_t)parent;
-    my_context->atforks[i].child = (uintptr_t)child;
-    my_context->atforks[i].handle = FindElfAddress(my_context, (uintptr_t)handle);
-    return 0;
+    (void)emu;
+    // this is partly incorrect, because the emulated functions should be executed by actual fork and not by my32_atfork...
+    // Owner resolution happens under the atfork table lock inside weft_atfork_add().
+    return weft_atfork_add(prepare, parent, child, handle) < 0 ? ENOMEM : 0;
 }
 
 EXPORT uint64_t my32___umoddi3(uint64_t a, uint64_t b)

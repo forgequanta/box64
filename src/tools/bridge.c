@@ -365,6 +365,36 @@ int isBridgeAddress(uintptr_t addr)
     return (one->CC == 0xCC && IsBridgeSignature(one->S, one->C) && (one->C3 == 0xC3 || one->C3 == 0xC2));
 }
 
+int BridgeContainsAddress(bridge_t* bridge, uintptr_t addr)
+{
+    if(!bridge || !addr)
+        return 0;
+    size_t brick_size = NBRICK * sizeof(onebridge_t);
+    for(brick_t* b = bridge->head; b; b = b->next) {
+        uintptr_t base = (uintptr_t)b->b;
+        if(addr >= base && addr < base + brick_size)
+            return 1;
+    }
+    return 0;
+}
+
+int BridgeCollectRanges(bridge_t* bridge, void** bases, size_t* sizes,
+                        int capacity)
+{
+    if(!bridge)
+        return 0;
+    size_t brick_size = NBRICK * sizeof(onebridge_t);
+    int count = 0;
+    for(brick_t* b = bridge->head; b; b = b->next) {
+        if(count < capacity && bases && sizes) {
+            bases[count] = b->b;
+            sizes[count] = brick_size;
+        }
+        count++;
+    }
+    return count;
+}
+
 void init_bridge_helper()
 {
 }

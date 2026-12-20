@@ -28,6 +28,9 @@ uintptr_t AddVSyscall(bridge_t* bridge, int num);
 const char* getBridgeName(void* addr);
 void* getBridgeFnc2(void* addr);
 int isBridgeAddress(uintptr_t addr);
+int BridgeContainsAddress(bridge_t* bridge, uintptr_t addr);
+int BridgeCollectRanges(bridge_t* bridge, void** bases, size_t* sizes,
+                        int capacity);
 int isInlinableNativeCall(uintptr_t addr);
 
 void init_bridge_helper(void);

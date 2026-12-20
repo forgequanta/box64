@@ -152,8 +152,7 @@ void closeAllDLOpened();
         lib->w.lib = dlopen(NULL, RTLD_LAZY | RTLD_GLOBAL);    \
     else
 
-#define CUSTOM_FINI \
-    closeAllDLOpened();
+/* Normal dependency unload must not close unrelated live dlopen handles. */
 
 // define all standard library functions
 #include "wrappedlib_init32.h"

@@ -13,6 +13,13 @@ void AddQuickCleanup(x64emu_t *emu, void *p);
 void CallCleanup(x64emu_t *emu, elfheader_t* h);
 void CallAllCleanup(x64emu_t *emu);
 void CallThreadCleanup(x64emu_t *emu);
+void CallThreadCleanupForElf(x64emu_t *emu, elfheader_t *h);
+int CallThreadCleanupForElfBudget(x64emu_t *emu, elfheader_t *h,
+                                  int max_exec);
+int CallThreadCleanupHasPending(x64emu_t *emu);
+int CallThreadCleanupHasPendingForElf(x64emu_t *emu, elfheader_t *h);
+void CallThreadCleanupDiscard(x64emu_t *emu);
+void CallThreadCleanupDiscardForElf(x64emu_t *emu, elfheader_t *h);
 void CallQuickCleanup(x64emu_t *emu, int status);
 
 #endif // __CLEANUP_H_

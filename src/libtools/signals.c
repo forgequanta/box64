@@ -918,15 +918,19 @@ static pthread_mutex_t weft_embed_lock = PTHREAD_MUTEX_INITIALIZER;
 static const int weft_embed_sig_table[4] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT };
 
 /*
- * Signal-handler fast-path / lifecycle note (task 6.4 boundary):
+ * Signal-handler fast-path / lifecycle note:
  * weft_signal_chain_host() may run inside a real host signal handler, so it
  * must never take weft_embed_lock or allocate.  The saved original action is
  * published with a per-slot sequence lock below; readers copy the struct and
- * retry if a concurrent configure/init write overlaps.  The remaining process
- * lifecycle race (signal delivery racing engine configure/cleanup on another
- * thread, including the plain active/host_dispatch flags) is intentionally
- * left for task 6.4's engine active-pin/closing protocol; this path stays
- * lock-free and allocation-free. */
+ * retry if a concurrent configure/init write overlaps.
+ *
+ * Concurrent final engine unload/cleanup racing signal delivery on another
+ * thread is the caller's ordering responsibility (UB); there is no active
+ * pin/quiesce wait for signals.  While the context is valid, this chain path
+ * stays lock-free and allocation-free.  Known box64-internal boundaries that
+ * remain outside this guarantee (e.g. thread_get_emu() locking/lifecycle in
+ * the full guest dispatch path) are documented rather than claimed fully
+ * async-signal-safe. */
 
 static int weft_embed_sig_slot(int native_sig)
 {

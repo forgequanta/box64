@@ -155,15 +155,39 @@ static void init_lib_loader_mutex(void)
     pthread_mutexattr_destroy(&attr);
 }
 
+static __thread int lib_loader_depth = 0;
+
 void lockLibLoader(void)
 {
     pthread_once(&lib_loader_mutex_once, init_lib_loader_mutex);
     pthread_mutex_lock(&lib_loader_mutex);
+    lib_loader_depth++;
 }
 
 void unlockLibLoader(void)
 {
+    if (lib_loader_depth > 0)
+        lib_loader_depth--;
     pthread_mutex_unlock(&lib_loader_mutex);
+}
+
+int weft_libloader_release_for_callback(void)
+{
+    int depth = lib_loader_depth;
+    while (lib_loader_depth > 0) {
+        lib_loader_depth--;
+        pthread_mutex_unlock(&lib_loader_mutex);
+    }
+    return depth;
+}
+
+void weft_libloader_reacquire_after_callback(int depth)
+{
+    while (depth > 0) {
+        pthread_mutex_lock(&lib_loader_mutex);
+        lib_loader_depth++;
+        depth--;
+    }
 }
 
 KHASH_MAP_IMPL_INT(mapoffsets, cstr_t);
@@ -218,7 +242,7 @@ library_t* getLib(lib_t* maplib, const char* path)
 {
     for(int i=0; i<maplib->libsz; ++i) {
         library_t *lib = maplib->libraries[i];
-        if(IsSameLib(lib, path)) {
+        if(lib && !lib->unloading && IsSameLib(lib, path)) {
             return lib;
         }
     }
@@ -343,6 +367,14 @@ static int AddNeededLib_add(lib_t** maplib, int local, needed_libs_t* needed, in
 {
     const char* path = needed->names[n];
     printf_dump(LOG_DEBUG, "Trying to add \"%s\" to maplib%s\n", path, local?" (local)":"");
+    if(weft_is_unloading_path(path)) {
+        char msg[768];
+        snprintf(msg, sizeof(msg),
+                 "Cannot load \"%s\": library is currently unloading", path);
+        dl_set_error(msg);
+        printf_dump(LOG_DEBUG, "%s\n", msg);
+        return 1;
+    }
     // first check if lib is already loaded
     library_t *lib = getLib(my_context->maplib, path);
     if(lib) {
@@ -1023,7 +1055,10 @@ int GetAnySymbolStartEnd(lib_t *maplib, const char* name, uintptr_t* start, uint
     if(!maplib)
         return 0;
     for(int i=0; i<maplib->libsz; ++i) {
-        elfheader_t* h = GetElf(maplib->libraries[i]);
+        library_t* lib = maplib->libraries[i];
+        if(!lib || weft_library_is_unloading(lib))
+            continue;
+        elfheader_t* h = GetElf(lib);
         if(h && ElfGetSymbolStartEnd(h, start, end, name, &version, &vername, 1, &veropt))
             return 1;
     }
@@ -1036,7 +1071,10 @@ int GetSymTabStartEnd(lib_t* maplib, const char* name, uintptr_t* start, uintptr
     if(!maplib)
         return 0;
     for(int i=0; i<maplib->libsz; ++i) {
-        elfheader_t* h = GetElf(maplib->libraries[i]);
+        library_t* lib = maplib->libraries[i];
+        if(!lib || weft_library_is_unloading(lib))
+            continue;
+        elfheader_t* h = GetElf(lib);
         if(box64_is32bits) {
             if(h && ElfGetSymTabStartEnd32(h, start, end, name))
                 return 1;

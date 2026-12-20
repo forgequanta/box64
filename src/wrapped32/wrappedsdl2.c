@@ -418,7 +418,7 @@ EXPORT void my32_2_SDL_FreeSurface(x64emu_t* emu, void* surface)
     my->SDL_FreeSurface(surface);
 }
 
-void* my32_prepare_thread(x64emu_t* emu, void* f, void* arg, int ssize, void** pet);
+void* my32_prepare_thread(x64emu_t* emu, void* f, void* arg, size_t ssize, void** pet);
 EXPORT void* my32_2_SDL_CreateThread(x64emu_t* emu, void* f, void* n, void* p)
 {
     void* et = NULL;

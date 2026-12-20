@@ -5,6 +5,7 @@
 
 #include "cleanup.h"
 #include "elfs/elfloader_private.h"
+#include "librarian.h"
 #include "box64context.h"
 #include "debug.h"
 #include "callback.h"
@@ -32,6 +33,22 @@ static pthread_mutex_t cleanup_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cleanup_gate_cond = PTHREAD_COND_INITIALIZER;
 static int cleanup_gate_busy = 0;
 static _Thread_local int cleanup_gate_owned = 0;
+
+static void weft_run_guest_cleanup_cb(x64emu_t* emu, uintptr_t f,
+                                      int arg, void* a)
+{
+    int ld = weft_libloader_release_for_callback();
+    RunFunctionWithEmu(emu, 0, f, arg, a);
+    weft_libloader_reacquire_after_callback(ld);
+}
+
+static void weft_run_guest_quick_cleanup_cb(x64emu_t* emu, uintptr_t f,
+                                            int status)
+{
+    int ld = weft_libloader_release_for_callback();
+    RunFunctionWithEmu(emu, 0, f, 2, NULL, status);
+    weft_libloader_reacquire_after_callback(ld);
+}
 
 static void atfork_child_cleanup(void)
 {
@@ -156,33 +173,40 @@ void CallThreadCleanup(x64emu_t *emu)
             cleanup = emu->cleanups[--emu->clean_sz];
             remaining = emu->clean_sz;
             have = 1;
+            if (emu->clean_sz == 0) {
+                box_free(emu->cleanups);
+                emu->cleanups = NULL;
+                emu->clean_cap = 0;
+            }
         } else if (emu->cleanups && emu->clean_sz == 0) {
             box_free(emu->cleanups);
             emu->cleanups = NULL;
             emu->clean_cap = 0;
-            pthread_mutex_unlock(&cleanup_mutex);
-            break;
         }
         pthread_mutex_unlock(&cleanup_mutex);
         if (!have)
             break;
         printf_log(LOG_DEBUG, "Call thread cleanup #%d (args:%d, arg:%p)\n",
                    remaining, cleanup.arg, cleanup.a);
-        RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
+        weft_run_guest_cleanup_cb(emu, (uintptr_t)cleanup.f, cleanup.arg,
+                                  cleanup.a);
     }
 }
 
-/* Run only current-thread TLS destructors whose function address belongs to
- * the guest ELF being unloaded, while that DSO is still mapped. Used by
- * weft_engine_dlclose() during public weft_unload/loader teardown before
- * dlclose unmaps the DSO. */
-void CallThreadCleanupForElf(x64emu_t *emu, elfheader_t *h)
+/* Run current-thread TLS destructors belonging to h, up to max_exec entries.
+ * Returns the number executed. Callbacks run outside cleanup_mutex; entries
+ * registered during callbacks are picked up by later iterations/budget. */
+int CallThreadCleanupForElfBudget(x64emu_t *emu, elfheader_t *h,
+                                  int max_exec)
 {
-    if (!emu || !h)
-        return;
+    int executed = 0;
+    if (!emu || !h || max_exec <= 0)
+        return 0;
     for (;;) {
         cleanup_t cleanup;
         int found = 0;
+        if (executed >= max_exec)
+            break;
         pthread_mutex_lock(&cleanup_mutex);
         if (emu->cleanups && emu->clean_sz > 0) {
             for (int i = emu->clean_sz - 1; i >= 0; --i) {
@@ -198,7 +222,7 @@ void CallThreadCleanupForElf(x64emu_t *emu, elfheader_t *h)
                     break;
                 }
             }
-            if (!found && emu->clean_sz == 0 && emu->cleanups) {
+            if (emu->clean_sz == 0 && emu->cleanups) {
                 box_free(emu->cleanups);
                 emu->cleanups = NULL;
                 emu->clean_cap = 0;
@@ -207,9 +231,97 @@ void CallThreadCleanupForElf(x64emu_t *emu, elfheader_t *h)
         pthread_mutex_unlock(&cleanup_mutex);
         if (!found)
             break;
-        RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg,
-                           cleanup.a);
+        executed++;
+        weft_run_guest_cleanup_cb(emu, (uintptr_t)cleanup.f, cleanup.arg,
+                                  cleanup.a);
     }
+    return executed;
+}
+
+/* Run only current-thread TLS destructors whose function address belongs to
+ * the guest ELF being unloaded, while that DSO is still mapped. Bounded to
+ * avoid an infinite self-reregistering destructor loop; remaining entries for
+ * this ELF are discarded with a diagnostic rather than left dangling after
+ * unmap. */
+void CallThreadCleanupForElf(x64emu_t *emu, elfheader_t *h)
+{
+    if (!emu || !h)
+        return;
+    (void)CallThreadCleanupForElfBudget(emu, h, 4096);
+    if (CallThreadCleanupHasPendingForElf(emu, h)) {
+        printf_log(LOG_NONE,
+                   "Error: TLS destructor for ELF %s kept re-registering; "
+                   "discarding remaining entries before unmap\n",
+                   h->name ? h->name : "(unknown)");
+        CallThreadCleanupDiscardForElf(emu, h);
+    }
+}
+
+void CallThreadCleanupDiscardForElf(x64emu_t *emu, elfheader_t *h)
+{
+    if (!emu || !h)
+        return;
+    pthread_mutex_lock(&cleanup_mutex);
+    if (emu->cleanups && emu->clean_sz > 0) {
+        int dst = 0;
+        for (int i = 0; i < emu->clean_sz; ++i) {
+            if (IsAddressInElfSpace(h, (uintptr_t)emu->cleanups[i].f))
+                continue;
+            if (dst != i)
+                emu->cleanups[dst] = emu->cleanups[i];
+            dst++;
+        }
+        emu->clean_sz = dst;
+        if (emu->clean_sz == 0 && emu->cleanups) {
+            box_free(emu->cleanups);
+            emu->cleanups = NULL;
+            emu->clean_cap = 0;
+        }
+    }
+    pthread_mutex_unlock(&cleanup_mutex);
+}
+
+int CallThreadCleanupHasPending(x64emu_t *emu)
+{
+    int pending = 0;
+    if (!emu)
+        return 0;
+    pthread_mutex_lock(&cleanup_mutex);
+    pending = emu->clean_sz > 0;
+    pthread_mutex_unlock(&cleanup_mutex);
+    return pending;
+}
+
+int CallThreadCleanupHasPendingForElf(x64emu_t *emu, elfheader_t *h)
+{
+    int pending = 0;
+    if (!emu || !h)
+        return 0;
+    pthread_mutex_lock(&cleanup_mutex);
+    if (emu->cleanups && emu->clean_sz > 0) {
+        for (int i = emu->clean_sz - 1; i >= 0; --i) {
+            if (IsAddressInElfSpace(h, (uintptr_t)emu->cleanups[i].f)) {
+                pending = 1;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cleanup_mutex);
+    return pending;
+}
+
+void CallThreadCleanupDiscard(x64emu_t *emu)
+{
+    if (!emu)
+        return;
+    pthread_mutex_lock(&cleanup_mutex);
+    if (emu->cleanups) {
+        box_free(emu->cleanups);
+        emu->cleanups = NULL;
+    }
+    emu->clean_sz = 0;
+    emu->clean_cap = 0;
+    pthread_mutex_unlock(&cleanup_mutex);
 }
 
 void CallCleanup(x64emu_t *emu, elfheader_t* h)
@@ -237,7 +349,8 @@ void CallCleanup(x64emu_t *emu, elfheader_t* h)
             break;
         printf_log(LOG_DEBUG, "Call cleanup #%d (args:%d, arg:%p)\n",
                    remaining, cleanup.arg, cleanup.a);
-        RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
+        weft_run_guest_cleanup_cb(emu, (uintptr_t)cleanup.f, cleanup.arg,
+                                  cleanup.a);
     }
 }
 
@@ -296,7 +409,8 @@ void CallAllCleanup(x64emu_t *emu)
         if (!have)
             break;
         printf_log(LOG_DEBUG, "Call cleanup #%d\n", remaining);
-        RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, cleanup.arg, cleanup.a);
+        weft_run_guest_cleanup_cb(emu, (uintptr_t)cleanup.f, cleanup.arg,
+                                  cleanup.a);
     }
 
     pthread_mutex_lock(&cleanup_gate_mutex);
@@ -327,6 +441,6 @@ void CallQuickCleanup(x64emu_t *emu, int status)
         pthread_mutex_unlock(&cleanup_mutex);
         if (!have)
             break;
-        RunFunctionWithEmu(emu, 0, (uintptr_t)cleanup.f, 2, NULL, status);
+        weft_run_guest_quick_cleanup_cb(emu, (uintptr_t)cleanup.f, status);
     }
 }
