@@ -207,6 +207,41 @@ static const char* host_path(void)
     return exe;
 }
 
+/* Embedded x86_64 ELF executions are routed through the sibling weft-exec
+ * launcher instead of re-executing the host process. */
+static const char* weft_exec_helper_path(void)
+{
+    static char path[PATH_MAX];
+    if (path[0])
+        return path;
+    Dl_info info;
+    const char* fname = NULL;
+    char resolved[PATH_MAX];
+    if (dladdr((void*)&weft_engine_init, &info) && info.dli_fname)
+        fname = info.dli_fname;
+    if (fname && realpath(fname, resolved))
+        fname = resolved;
+    if (fname) {
+        char dir[PATH_MAX];
+        if (snprintf(dir, sizeof(dir), "%s", fname) < (int)sizeof(dir)) {
+            char* slash = strrchr(dir, '/');
+            if (slash) {
+                if (slash == dir)
+                    slash[1] = '\0';
+                else
+                    *slash = '\0';
+                if (snprintf(path, sizeof(path), "%s/weft-exec", dir) <
+                    (int)sizeof(path))
+                    return path;
+            }
+        }
+    }
+    snprintf(path, sizeof(path), "weft-exec");
+    return path;
+}
+
+extern int box64_weft_embedded_exec;
+
 static void setup_host_env(box64context_t* ctx)
 {
     int envc = 0;
@@ -643,7 +678,7 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
      * (weft_default_library_policy) remains installed. */
     my_context->no_main_elf = 1;
     my_context->fullpath = box_strdup(host_path());
-    my_context->box64path = box_strdup(host_path());
+    my_context->box64path = box_strdup(weft_exec_helper_path());
     my_context->elfcap = 16;
     my_context->elfs = (elfheader_t**)box_calloc(my_context->elfcap, sizeof(elfheader_t*));
     my_context->elfsize = 1;
@@ -830,6 +865,56 @@ static int weft_engine_cleanup_internal(weft_engine* e)
 void weft_engine_cleanup(weft_engine* e)
 {
     (void)weft_engine_cleanup_internal(e);
+}
+
+int weft_engine_exec_main(const weft_engine_config* cfg, int argc,
+                          const char* const argv[], char* const envp[])
+{
+    weft_clear_error();
+    weft_engine_config c;
+    memset(&c, 0, sizeof(c));
+    c.dynarec = -1;
+    c.exit_policy = WEFT_EXIT_LINUX;
+    c.struct_size = sizeof(c);
+    c.abi_version = WEFT_ABI_VERSION;
+    if (cfg)
+        c = *cfg;
+    if (!validate_config(&c))
+        return WEFT_ERR_INVALID;
+    if (!argv || argc < 2 || !argv[1] || !argv[1][0]) {
+        weft_set_error("weft_engine_exec_main: missing x86_64 executable");
+        return WEFT_ERR_INVALID;
+    }
+    pthread_mutex_lock(&g_engine_mutex);
+    if (g_active_engine || my_context) {
+        pthread_mutex_unlock(&g_engine_mutex);
+        weft_set_error("weft_engine_exec_main: process already owns an engine");
+        return WEFT_ERR_BUSY;
+    }
+    pthread_mutex_unlock(&g_engine_mutex);
+
+    weft_load_env_defaults();
+    if (c.library_paths && *c.library_paths)
+        box64env.ld_library_path = box_strdup(c.library_paths);
+    if (c.dynarec == 0 || c.dynarec == 1)
+        SET_BOX64ENV(dynarec, c.dynarec);
+    SET_BOX64ENV(log, c.trace ? LOG_DEBUG : LOG_NONE);
+    SET_BOX64ENV(nobanner, 1);
+    box64_pagesize = (uintptr_t)sysconf(_SC_PAGESIZE);
+    if (!box64_pagesize)
+        box64_pagesize = 4096;
+    box64_weft_embedded_exec = 1;
+    weft_box64_set_exit_policy((int)c.exit_policy);
+    box64_guest_name = WEFT_GUEST_NAME;
+
+    x64emu_t* emu = NULL;
+    elfheader_t* elf_header = NULL;
+    int rc = initialize(argc, (const char**)argv, (char**)envp, &emu, &elf_header, 1);
+    if (rc != 0 || !emu || !elf_header) {
+        weft_set_error("weft_engine_exec_main: initialize failed");
+        return WEFT_ERR_INVALID;
+    }
+    return emulate(emu, elf_header);
 }
 
 void* weft_engine_dlopen(weft_engine* e, const char* path, int mode)

@@ -3541,6 +3541,132 @@ static char** spawn_env_with_arg0(char* const envp[], const char* name, const ch
     return ret;
 }
 
+/* Embedded Weft guest-exec environment.
+ *
+ * When my_context->no_main_elf is set (Weft engine hosting a host process),
+ * x86_64 ELF execve/posix_spawn must launch Weft's guest-exec launcher instead
+ * of re-executing the host binary. The launcher needs the same library search
+ * configuration as the parent engine; pass it via private WEFT_EXEC_*
+ * variables so the helper process need not read host BOX64_* settings. */
+extern int box64_weft_embedded_exec;
+
+typedef struct weft_child_env_s {
+    char** envp;
+    char* strings[6];
+    int count;
+} weft_child_env_t;
+
+static void weft_child_env_free(weft_child_env_t* e)
+{
+    if (!e)
+        return;
+    for (int i = 0; i < e->count; ++i)
+        box_free(e->strings[i]);
+    box_free(e->envp);
+    memset(e, 0, sizeof(*e));
+}
+
+static int weft_env_key_matches(const char* entry, const char* key)
+{
+    size_t n = strlen(key);
+    return entry && !strncmp(entry, key, n) && entry[n] == '=';
+}
+
+static char* weft_make_env_string(const char* key, const char* value)
+{
+    size_t n = strlen(key) + 1 + strlen(value) + 1;
+    char* s = (char*)box_malloc(n);
+    snprintf(s, n, "%s=%s", key, value);
+    return s;
+}
+
+static int weft_embedded_x64_exec(x64emu_t* emu, int x64)
+{
+    return x64 && emu && emu->context &&
+           (emu->context->no_main_elf || box64_weft_embedded_exec);
+}
+
+static int weft_child_env_build(weft_child_env_t* out, char* const base[],
+                                const char* arg0)
+{
+    static const char* const keys[] = {
+        "WEFT_EXEC_LIBRARY_PATHS",
+        "WEFT_EXEC_DYNAREC",
+        "WEFT_EXEC_TRACE",
+        "WEFT_EXEC_EXIT_POLICY",
+        "BOX64_ARG0",
+    };
+    memset(out, 0, sizeof(*out));
+    if (!base)
+        base = environ;
+    size_t kept = 0;
+    if (base) {
+        for (size_t i = 0; base[i]; ++i) {
+            int skip = 0;
+            for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
+                if (weft_env_key_matches(base[i], keys[k])) {
+                    skip = 1;
+                    break;
+                }
+            if (!skip)
+                ++kept;
+        }
+    }
+
+    char* lib_paths = NULL;
+    if (my_context && my_context->box64_ld_lib.size > 0) {
+        size_t total = 1;
+        for (int i = 0; i < my_context->box64_ld_lib.size; ++i)
+            total += strlen(my_context->box64_ld_lib.paths[i]) + 1;
+        lib_paths = (char*)box_malloc(total);
+        lib_paths[0] = '\0';
+        for (int i = 0; i < my_context->box64_ld_lib.size; ++i) {
+            if (i)
+                strcat(lib_paths, ":");
+            strcat(lib_paths, my_context->box64_ld_lib.paths[i]);
+        }
+    }
+    int extra = 4 + (lib_paths ? 1 : 0) + (arg0 ? 1 : 0);
+    out->envp = (char**)box_calloc(kept + (size_t)extra + 1, sizeof(char*));
+    if (!out->envp) {
+        if (lib_paths)
+            box_free(lib_paths);
+        return -1;
+    }
+    size_t pos = 0;
+    if (base) {
+        for (size_t i = 0; base[i]; ++i) {
+            int skip = 0;
+            for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
+                if (weft_env_key_matches(base[i], keys[k])) {
+                    skip = 1;
+                    break;
+                }
+            if (!skip)
+                out->envp[pos++] = base[i];
+        }
+    }
+    if (lib_paths) {
+        out->strings[out->count++] =
+            weft_make_env_string("WEFT_EXEC_LIBRARY_PATHS", lib_paths);
+        box_free(lib_paths);
+    }
+    out->strings[out->count++] = weft_make_env_string(
+        "WEFT_EXEC_DYNAREC", BOX64ENV(dynarec) ? "1" : "0");
+    out->strings[out->count++] = weft_make_env_string(
+        "WEFT_EXEC_TRACE", (BOX64ENV(log) > LOG_NONE) ? "1" : "0");
+    /* Guest helpers run as normal Linux processes: exit(0) must terminate the
+     * helper, unlike the parent Electron process which may use WEFT_EXIT_PARK. */
+    out->strings[out->count++] =
+        weft_make_env_string("WEFT_EXEC_EXIT_POLICY", "0");
+    if (arg0)
+        out->strings[out->count++] = weft_make_env_string("BOX64_ARG0", arg0);
+    for (int i = 0; i < out->count; ++i)
+        out->envp[pos++] = out->strings[i];
+    out->envp[pos] = NULL;
+    return 0;
+}
+
 EXPORT int32_t my_execv(x64emu_t* emu, const char* path, char* const argv[])
 {
     int ret;
@@ -3614,10 +3740,18 @@ EXPORT int32_t my_execv(x64emu_t* emu, const char* path, char* const argv[])
         if (my__environ != my_context->envv) envv = my__environ;
         if (my___environ != my_context->envv) envv = my___environ;
         char* arg0_env = NULL;
+        weft_child_env_t helper_env;
+        memset(&helper_env, 0, sizeof(helper_env));
+        int is_helper = weft_embedded_x64_exec(emu, x64);
         if(self)
             newargv[1] = emu->context->fullpath;
         else {
-            if (strcmp(newargv[toadd], skip_first ? argv[skip_first] : path)) {
+            if (is_helper) {
+                char* const* base = envv ? envv : (environ ? environ : NULL);
+                weft_child_env_build(&helper_env, base,
+                                     argv[0] ? argv[0] : path);
+                envv = helper_env.envp;
+            } else if (strcmp(newargv[toadd], skip_first ? argv[skip_first] : path)) {
                 if (envv)
                     envv = spawn_env_with_arg0(envv, x86 ? "BOX86_ARG0" : "BOX64_ARG0", newargv[toadd], &arg0_env);
                 else
@@ -3632,7 +3766,9 @@ EXPORT int32_t my_execv(x64emu_t* emu, const char* path, char* const argv[])
             ret = execve(newargv[0], (char* const*)newargv, envv);
         else
             ret = execv(newargv[0], (char* const*)newargv);
-        if (arg0_env) {
+        if (helper_env.envp) {
+            weft_child_env_free(&helper_env);
+        } else if (arg0_env) {
             box_free(arg0_env);
             box_free(envv);
         }
@@ -3689,17 +3825,29 @@ EXPORT int32_t my_execve(x64emu_t* emu, const char* path, char* const argv[], ch
         if(python) newargv[1] = emu->context->pythonpath; // script needs to be launched with bash
         memcpy(newargv+toadd, argv+skip_first, sizeof(char*)*(n+1-skip_first));
         char* arg0_env = NULL;
+        weft_child_env_t helper_env;
+        memset(&helper_env, 0, sizeof(helper_env));
+        int is_helper = weft_embedded_x64_exec(emu, x64);
+        char** exec_envp = envp;
         if(self) newargv[toadd] = emu->context->fullpath;
         else {
-            if (strcmp(newargv[toadd], path)) {
+            if (is_helper) {
+                char* const* base = envp ? envp : (environ ? environ : NULL);
+                weft_child_env_build(&helper_env, base,
+                                     argv[0] ? argv[0] : path);
+                exec_envp = helper_env.envp;
+            } else if (strcmp(newargv[toadd], path)) {
                 if (!envp) envp = environ;
                 envp = spawn_env_with_arg0(envp, x86 ? "BOX86_ARG0" : "BOX64_ARG0", newargv[toadd], &arg0_env);
+                exec_envp = envp;
             }
             newargv[toadd] = path;
         }
-        printf_log(LOG_DEBUG, " => execve(\"%s\", %p [\"%s\", \"%s\", \"%s\"...:%d], %p)\n", newargv[0], newargv, newargv[0], (n+toadd-skip_first)?newargv[1]:"", ((n+toadd-skip_first)>1)?newargv[2]:"",n, envp);
-        int ret = execve(newargv[0], (char* const*)newargv, envp);
-        if (arg0_env) {
+        printf_log(LOG_DEBUG, " => execve(\"%s\", %p [\"%s\", \"%s\", \"%s\"...:%d], %p)\n", newargv[0], newargv, newargv[0], (n+toadd-skip_first)?newargv[1]:"", ((n+toadd-skip_first)>1)?newargv[2]:"",n, exec_envp);
+        int ret = execve(newargv[0], (char* const*)newargv, exec_envp);
+        if (helper_env.envp) {
+            weft_child_env_free(&helper_env);
+        } else if (arg0_env) {
             box_free(arg0_env);
             box_free((char**)envp);
         }
@@ -3805,7 +3953,7 @@ EXPORT int32_t my_execvp(x64emu_t* emu, const char* path, char* const argv[])
         //else if(script) newargv[2] = fullpath;
         else {
             // TODO check if envp is not environ and add the value on a copy
-            if(strcmp(newargv[toadd], path))
+            if(!weft_embedded_x64_exec(emu, x64) && strcmp(newargv[toadd], path))
                 setenv(x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], 1);
             newargv[toadd] = fullpath;
         }
@@ -3816,7 +3964,14 @@ EXPORT int32_t my_execvp(x64emu_t* emu, const char* path, char* const argv[])
         if(my__environ!=my_context->envv) envv = my__environ;
         if(my___environ!=my_context->envv) envv = my___environ;
         int ret;
-        if(envv)
+        weft_child_env_t helper_env;
+        memset(&helper_env, 0, sizeof(helper_env));
+        if (weft_embedded_x64_exec(emu, x64)) {
+            char* const* base = envv ? envv : (environ ? environ : NULL);
+            weft_child_env_build(&helper_env, base, argv[0] ? argv[0] : path);
+            ret = execve(newargv[0], (char* const*)newargv, helper_env.envp);
+            weft_child_env_free(&helper_env);
+        } else if(envv)
             ret = execvpe(newargv[0], newargv, envv);
         else
             ret = execvp(newargv[0], newargv);
@@ -3976,20 +4131,35 @@ EXPORT int32_t my_execvpe(x64emu_t* emu, const char* path, char* argv[], char* c
         for (int j=0; j<i; ++j)
             newargv[j+toadd] = argv[j];
         char* arg0_env = NULL;
+        weft_child_env_t helper_env;
+        memset(&helper_env, 0, sizeof(helper_env));
+        int is_helper = weft_embedded_x64_exec(emu, x64);
+        char** exec_envp = envp;
         if(self) newargv[1] = emu->context->fullpath;
         //else if(script) newargv[2] = fullpath;
         else {
-            if (strcmp(newargv[toadd], path)) {
+            if (is_helper) {
+                char* const* base = envp ? envp : (environ ? environ : NULL);
+                weft_child_env_build(&helper_env, base,
+                                     argv[0] ? argv[0] : path);
+                exec_envp = helper_env.envp;
+            } else if (strcmp(newargv[toadd], path)) {
                 if (!envp) envp = environ;
                 envp = spawn_env_with_arg0(envp, x86 ? "BOX86_ARG0" : "BOX64_ARG0", newargv[toadd], &arg0_env);
+                exec_envp = envp;
             }
             newargv[toadd] = fullpath;
         }
 
         printf_log(LOG_DEBUG, " => execvpe(\"%s\", %p [\"%s\", \"%s\"...:%d])\n", newargv[0], newargv, newargv[1], i?newargv[2]:"", i);
         int ret;
-        ret = execvpe(newargv[0], newargv, envp);
-        if (arg0_env) {
+        if (helper_env.envp)
+            ret = execve(newargv[0], newargv, exec_envp);
+        else
+            ret = execvpe(newargv[0], newargv, envp);
+        if (helper_env.envp) {
+            weft_child_env_free(&helper_env);
+        } else if (arg0_env) {
             box_free(arg0_env);
             box_free((char**)envp);
         }
@@ -4077,15 +4247,28 @@ EXPORT int32_t my_posix_spawn(x64emu_t* emu, pid_t* pid, const char* fullpath,
         memcpy(newargv+toadd, argv, (n+1)*sizeof(char*));
         char** spawn_envp = (char**)envp;
         char* arg0_env = NULL;
+        weft_child_env_t helper_env;
+        memset(&helper_env, 0, sizeof(helper_env));
+        int is_helper = weft_embedded_x64_exec(emu, x64);
         if(self) newargv[toadd] = emu->context->fullpath;
         else {
-            if(strcmp(newargv[toadd], fullpath))
-                spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
-            newargv[toadd] = fullpath;
+            if (is_helper) {
+                char* const* base = envp ? envp : (environ ? environ : NULL);
+                weft_child_env_build(&helper_env, base,
+                                     argv[0] ? argv[0] : fullpath);
+                spawn_envp = helper_env.envp;
+                newargv[toadd] = fullpath;
+            } else {
+                if(strcmp(newargv[toadd], fullpath))
+                    spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
+                newargv[toadd] = fullpath;
+            }
         }
         printf_log(/*LOG_DEBUG*/LOG_INFO, " => posix_spawn(%p, \"%s\", %p, %p, %p [\"%s\", \"%s\", \"%s\"...:%d], %p)\n", pid, newargv[0], actions, attrp, newargv, newargv[0], newargv[1], newargv[2]?newargv[2]:"", n, envp);
         ret = posix_spawn(pid, newargv[0], actions, attrp, (char* const*)newargv, spawn_envp);
-        if (spawn_envp != envp) {
+        if (helper_env.envp) {
+            weft_child_env_free(&helper_env);
+        } else if (spawn_envp != envp) {
             box_free(arg0_env);
             box_free(spawn_envp);
         }
@@ -4126,15 +4309,28 @@ EXPORT int32_t my_posix_spawnp(x64emu_t* emu, pid_t* pid, const char* path,
         memcpy(newargv+toadd, argv, (n+1)*sizeof(char*));
         char** spawn_envp = (char**)envp;
         char* arg0_env = NULL;
+        weft_child_env_t helper_env;
+        memset(&helper_env, 0, sizeof(helper_env));
+        int is_helper = weft_embedded_x64_exec(emu, x64);
         if(self) newargv[toadd] = emu->context->fullpath;
         else {
-            if(strcmp(newargv[toadd], fullpath))
-                spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
-            newargv[toadd] = fullpath;
+            if (is_helper) {
+                char* const* base = envp ? envp : (environ ? environ : NULL);
+                weft_child_env_build(&helper_env, base,
+                                     argv[0] ? argv[0] : fullpath);
+                spawn_envp = helper_env.envp;
+                newargv[toadd] = fullpath;
+            } else {
+                if(strcmp(newargv[toadd], fullpath))
+                    spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
+                newargv[toadd] = fullpath;
+            }
         }
         printf_log(/*LOG_DEBUG*/LOG_INFO, " => posix_spawn(%p, \"%s\", %p, %p, %p [\"%s\", \"%s\", \"%s\"...:%d], %p)\n", pid, newargv[0], actions, attrp, newargv, newargv[0], newargv[1], newargv[2]?newargv[2]:"", n, envp);
         ret = posix_spawn(pid, newargv[0], actions, attrp, (char* const*)newargv, spawn_envp);
-        if (spawn_envp != envp) {
+        if (helper_env.envp) {
+            weft_child_env_free(&helper_env);
+        } else if (spawn_envp != envp) {
             box_free(arg0_env);
             box_free(spawn_envp);
         }

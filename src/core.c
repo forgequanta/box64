@@ -96,6 +96,10 @@ cpu_ext_t cpuext = {0};
 int box64_wine = 0;
 const char* box64_guest_name = NULL;
 const char* box64_wine_guest_name = NULL;
+/* Set by the embedded Weft guest-exec entry point: the caller already
+ * configured box64env/library paths, so core initialize must not re-read
+ * host BOX64_* environment variables or rc files. */
+int box64_weft_embedded_exec = 0;
 
 #ifdef HAVE_TRACE
 rbtree_t* trace_tree = NULL;
@@ -851,8 +855,10 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     if(!box64_pagesize)
         box64_pagesize = 4096;
 
-    LoadEnvVariables();
-    InitializeEnvFiles();
+    if (!box64_weft_embedded_exec) {
+        LoadEnvVariables();
+        InitializeEnvFiles();
+    }
 
     const char* prog = argv[1];
     int nextarg = 1;
@@ -906,7 +912,8 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     InitializeSystemInfo();
     displayMiscInfo();
 
-    hookMangoHud();
+    if (!box64_weft_embedded_exec)
+        hookMangoHud();
 
     char* bashpath = NULL;
     {
