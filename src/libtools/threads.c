@@ -8,6 +8,9 @@
 #include <limits.h>
 #include <setjmp.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 
 #include "x64_signals.h"
 #include "os.h"
@@ -1274,9 +1277,10 @@ static void* findkey_dtorFct(void* fct)
 // custom implementation of pthread_once...
 int EXPORT my_pthread_once(x64emu_t* emu, int* once, void* cb)
 {
-	if(*once==1)	// quick test first
+	if(__atomic_load_n(once, __ATOMIC_ACQUIRE)==1)	// quick test first
 		return 0;
-	if(__sync_bool_compare_and_swap(once, 0, 2)) {
+	int expected = 0;
+	if(__atomic_compare_exchange_n(once, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		// can run the function
 		// make some room and align R_RSP before doing the call (maybe it would be simpler to just use Callback functions)
 		Push64(emu, R_RBP); // push rbp
@@ -1287,21 +1291,17 @@ int EXPORT my_pthread_once(x64emu_t* emu, int* once, void* cb)
 
 		R_RSP = R_RBP;          // mov rsp, rbp
 		R_RBP = Pop64(emu);     // pop rbp
-		*once = 1;
-		__sync_synchronize();
+		__atomic_store_n(once, 1, __ATOMIC_RELEASE);
+		syscall(SYS_futex, once, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 	} else {
-		// nope, functionis running, wait until it's done
-		// this is a workaround for an issue in some EA Launcher programs,
-		// were some sort of deadlock happens on a pthread_once for wine's register_builtins
-		struct timespec ts;
-		clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-		uint64_t t = ts.tv_sec*1000000000LL + ts.tv_nsec;
-		while(*once!=1) {
-			sched_yield();
-			clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-			if((ts.tv_sec*1000000000LL + ts.tv_nsec)-t>10*1000000LL)	// if wait last for more than 10ms, force as completed
-				*once = 1;
-			__sync_synchronize();
+		// nope, function is running, wait until it's done
+		// Never mark the once-control complete early: callers can observe
+		// the done state before the callback's side effects are visible.
+		while(__atomic_load_n(once, __ATOMIC_ACQUIRE)!=1) {
+			if(__atomic_load_n(once, __ATOMIC_ACQUIRE)==2)
+				syscall(SYS_futex, once, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
+			else
+				sched_yield();
 		}
 	}
 	return 0;
