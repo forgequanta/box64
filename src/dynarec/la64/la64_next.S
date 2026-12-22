@@ -27,6 +27,14 @@
 
 .global la64_next
 .global la64_next_invalid
+.global la64_next_spill_start
+.global la64_next_spill_end
+.global la64_next_invalid_spill_start
+.global la64_next_invalid_spill_end
+.hidden la64_next_spill_start
+.hidden la64_next_spill_end
+.hidden la64_next_invalid_spill_start
+.hidden la64_next_invalid_spill_end
 
     .8byte  0   // NULL pointer before la64_next, for getDB
 la64_next:
@@ -35,24 +43,9 @@ la64_next:
     // Spill the full guest register state into emu before calling C code:
     // a signal delivered while inside LinkNext/LinkNextInvalid has no
     // dynablock and builds its signal frame from emu.
-    st.d   RAX, Emu, (8 * 0)
-    st.d   RCX, Emu, (8 * 1)
-    st.d   RDX, Emu, (8 * 2)
-    st.d   RBX, Emu, (8 * 3)
-    st.d   RSP, Emu, (8 * 4)
-    st.d   RBP, Emu, (8 * 5)
-    st.d   RSI, Emu, (8 * 6)
-    st.d   RDI, Emu, (8 * 7)
-    st.d   R8,  Emu, (8 * 8)
-    st.d   R9,  Emu, (8 * 9)
-    st.d   R10, Emu, (8 * 10)
-    st.d   R11, Emu, (8 * 11)
-    st.d   R12, Emu, (8 * 12)
-    st.d   R13, Emu, (8 * 13)
-    st.d   R14, Emu, (8 * 14)
-    st.d   R15, Emu, (8 * 15)
-    st.d   Flags, Emu, (8 * 16)
-    st.d   RIP, Emu, (8 * 17)
+la64_next_spill_start:
+    LA64_SPILL_GUEST_STATE
+la64_next_spill_end:
     addi.d $sp, $sp, -(8 * 12)
     st.d   RDI, $sp, 0
     st.d   RSI, $sp, 8
@@ -81,6 +74,10 @@ la64_next:
     bl LinkNext
     // preserve return value
     move   $r16, $a0
+    // LinkNext may have updated the stack return-address slot; keep emu->ip
+    // in sync for any signal delivered before the final register restore.
+    ld.d   $r19, $sp, 80
+    st.d   $r19, Emu, (8 * 17)
     restore_vzero
     // pop regs
     ld.d   RDI, $sp, 0
@@ -110,24 +107,9 @@ la64_next_invalid:
     // move emu to a0
     // move IP address to a1
     // Spill all guest registers for signal-frame reconstruction inside C.
-    st.d   RAX, Emu, (8 * 0)
-    st.d   RCX, Emu, (8 * 1)
-    st.d   RDX, Emu, (8 * 2)
-    st.d   RBX, Emu, (8 * 3)
-    st.d   RSP, Emu, (8 * 4)
-    st.d   RBP, Emu, (8 * 5)
-    st.d   RSI, Emu, (8 * 6)
-    st.d   RDI, Emu, (8 * 7)
-    st.d   R8,  Emu, (8 * 8)
-    st.d   R9,  Emu, (8 * 9)
-    st.d   R10, Emu, (8 * 10)
-    st.d   R11, Emu, (8 * 11)
-    st.d   R12, Emu, (8 * 12)
-    st.d   R13, Emu, (8 * 13)
-    st.d   R14, Emu, (8 * 14)
-    st.d   R15, Emu, (8 * 15)
-    st.d   Flags, Emu, (8 * 16)
-    st.d   RIP, Emu, (8 * 17)
+la64_next_invalid_spill_start:
+    LA64_SPILL_GUEST_STATE
+la64_next_invalid_spill_end:
     addi.d $sp, $sp, -(8 * 12)
     st.d   RDI, $sp, 0
     st.d   RSI, $sp, 8
@@ -156,6 +138,8 @@ la64_next_invalid:
     bl LinkNextInvalid
     // preserve return value
     move   $r16, $a0
+    ld.d   $r19, $sp, 80
+    st.d   $r19, Emu, (8 * 17)
     restore_vzero
     // pop regs
     ld.d   RDI, $sp, 0

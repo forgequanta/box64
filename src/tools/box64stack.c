@@ -18,8 +18,13 @@
 EXPORTDYN
 int CalcStackSize(box64context_t *context)
 {
+    extern size_t box64_weft_exec_stack_size;
     printf_log(LOG_DEBUG, "Calc stack size, based on %d elf(s)\n", context->elfsize);
     context->stacksz = context->no_main_elf ? 32 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (box64_weft_exec_stack_size &&
+        box64_weft_exec_stack_size >= 64 * 1024 &&
+        box64_weft_exec_stack_size <= 1024ULL * 1024 * 1024)
+        context->stacksz = box64_weft_exec_stack_size;
     context->stackalign = 16;
     for (int i=0; i<context->elfsize; ++i)
         if (context->elfs[i])

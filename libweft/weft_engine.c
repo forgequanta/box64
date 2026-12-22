@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -100,6 +101,7 @@ typedef struct weft_callback_entry {
     char* signature;
     uintptr_t bridge;
     uint32_t token;
+    int active;
 } weft_callback_entry_t;
 
 struct weft_engine {
@@ -208,36 +210,50 @@ static const char* host_path(void)
 }
 
 /* Embedded x86_64 ELF executions are routed through the sibling weft-exec
- * launcher instead of re-executing the host process. */
-static const char* weft_exec_helper_path(void)
+ * launcher instead of re-executing the host process. Resolution is based on
+ * the engine library's own path, validated before use, and never falls back
+ * to a bare name/PATH search. */
+static pthread_once_t g_weft_exec_helper_once = PTHREAD_ONCE_INIT;
+static char g_weft_exec_helper_path[PATH_MAX];
+static int g_weft_exec_helper_ok = 0;
+
+static void weft_exec_helper_init(void)
 {
-    static char path[PATH_MAX];
-    if (path[0])
-        return path;
     Dl_info info;
     const char* fname = NULL;
     char resolved[PATH_MAX];
-    if (dladdr((void*)&weft_engine_init, &info) && info.dli_fname)
+    if (dladdr((void*)&weft_exec_helper_init, &info) && info.dli_fname)
         fname = info.dli_fname;
-    if (fname && realpath(fname, resolved))
+    if (!fname)
+        return;
+    if (realpath(fname, resolved))
         fname = resolved;
-    if (fname) {
-        char dir[PATH_MAX];
-        if (snprintf(dir, sizeof(dir), "%s", fname) < (int)sizeof(dir)) {
-            char* slash = strrchr(dir, '/');
-            if (slash) {
-                if (slash == dir)
-                    slash[1] = '\0';
-                else
-                    *slash = '\0';
-                if (snprintf(path, sizeof(path), "%s/weft-exec", dir) <
-                    (int)sizeof(path))
-                    return path;
-            }
-        }
+    if (!fname[0] || !strchr(fname, '/'))
+        return;
+    char dir[PATH_MAX];
+    if (snprintf(dir, sizeof(dir), "%s", fname) >= (int)sizeof(dir))
+        return;
+    char* slash = strrchr(dir, '/');
+    if (!slash)
+        return;
+    if (slash == dir)
+        slash[1] = '\0';
+    else
+        *slash = '\0';
+    if (snprintf(g_weft_exec_helper_path, sizeof(g_weft_exec_helper_path),
+                 "%s/weft-exec", dir) >= (int)sizeof(g_weft_exec_helper_path))
+        return;
+    if (access(g_weft_exec_helper_path, X_OK) == 0) {
+        struct stat st;
+        if (stat(g_weft_exec_helper_path, &st) == 0 && S_ISREG(st.st_mode))
+            g_weft_exec_helper_ok = 1;
     }
-    snprintf(path, sizeof(path), "weft-exec");
-    return path;
+}
+
+static const char* weft_exec_helper_path(void)
+{
+    pthread_once(&g_weft_exec_helper_once, weft_exec_helper_init);
+    return g_weft_exec_helper_ok ? g_weft_exec_helper_path : NULL;
 }
 
 extern int box64_weft_embedded_exec;
@@ -385,6 +401,9 @@ static void add_trimmed_library_paths(const char* list,
     }
 }
 
+void weft_setup_library_paths_core(box64context_t* ctx,
+                                   const char* explicit_paths);
+
 static void setup_library_paths(box64context_t* ctx, const char* explicit_paths)
 {
     /* Documented default search set (used only when library_paths is unset,
@@ -414,6 +433,12 @@ static void setup_library_paths(box64context_t* ctx, const char* explicit_paths)
     /* Library category decisions come exclusively from the engine policy hook
      * (or the matching built-in fallback), not box64_emulated_libs. */
     ParseList(".:bin", &ctx->box64_path, 1);
+}
+
+void weft_setup_library_paths_core(box64context_t* ctx,
+                                   const char* explicit_paths)
+{
+    setup_library_paths(ctx, explicit_paths);
 }
 
 static int apply_guest_stack_size(weft_engine* e, box64context_t* ctx,
@@ -666,6 +691,8 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     if (c.library_policy) {
         my_context->weft_library_policy = (void*)c.library_policy;
         my_context->weft_library_policy_user = c.library_policy_user;
+        my_context->weft_library_policy_is_default =
+            c.library_policy_is_default ? 1 : 0;
     }
     if (c.memory_ops &&
         c.memory_ops->struct_size >= sizeof(weft_engine_memory_ops)) {
@@ -678,7 +705,10 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
      * (weft_default_library_policy) remains installed. */
     my_context->no_main_elf = 1;
     my_context->fullpath = box_strdup(host_path());
-    my_context->box64path = box_strdup(weft_exec_helper_path());
+    {
+        const char* helper = weft_exec_helper_path();
+        my_context->box64path = helper ? box_strdup(helper) : NULL;
+    }
     my_context->elfcap = 16;
     my_context->elfs = (elfheader_t**)box_calloc(my_context->elfcap, sizeof(elfheader_t*));
     my_context->elfsize = 1;
@@ -867,9 +897,35 @@ void weft_engine_cleanup(weft_engine* e)
     (void)weft_engine_cleanup_internal(e);
 }
 
-int weft_engine_exec_main(const weft_engine_config* cfg, int argc,
-                          const char* const argv[], char* const envp[])
+extern int box64_weft_embedded_exec;
+extern const char* box64_weft_exec_argv0;
+extern char* const* box64_weft_exec_envp;
+extern const void* box64_weft_exec_auxv;
+extern size_t box64_weft_exec_stack_size;
+extern void weft_signal_helper_configure(int embedded, int host_dispatch);
+
+static int weft_exec_write_status(int fd, int status, int err)
 {
+    if (fd < 0)
+        return 0;
+    struct {
+        int32_t status;
+        int32_t err;
+    } msg = {status, err};
+    ssize_t n;
+    do {
+        n = write(fd, &msg, sizeof(msg));
+    } while (n < 0 && errno == EINTR);
+    close(fd);
+    return n == (ssize_t)sizeof(msg) ? 0 : -1;
+}
+
+int weft_engine_exec_main(const weft_engine_config* cfg,
+                          const char* guest_argv0, int argc,
+                          const char* const argv[], char* const envp[],
+                          int status_fd, const void* auxv)
+{
+    static _Atomic int s_exec_state = 0;
     weft_clear_error();
     weft_engine_config c;
     memset(&c, 0, sizeof(c));
@@ -879,23 +935,58 @@ int weft_engine_exec_main(const weft_engine_config* cfg, int argc,
     c.abi_version = WEFT_ABI_VERSION;
     if (cfg)
         c = *cfg;
-    if (!validate_config(&c))
+    if (!validate_config(&c)) {
+        weft_exec_write_status(status_fd, -1, EINVAL);
         return WEFT_ERR_INVALID;
+    }
+    if (c.library_policy || c.library_policy_user || c.memory_ops ||
+        (c.log_path && *c.log_path) || c.exit_policy != WEFT_EXIT_LINUX) {
+        weft_set_error("weft_engine_exec_main: unsupported helper config field");
+        weft_exec_write_status(status_fd, -1, ENOTSUP);
+        return WEFT_ERR_INVALID;
+    }
     if (!argv || argc < 2 || !argv[1] || !argv[1][0]) {
         weft_set_error("weft_engine_exec_main: missing x86_64 executable");
+        weft_exec_write_status(status_fd, -1, ENOENT);
         return WEFT_ERR_INVALID;
+    }
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&s_exec_state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        weft_set_error("weft_engine_exec_main: process already entered exec");
+        weft_exec_write_status(status_fd, -1, EBUSY);
+        return WEFT_ERR_BUSY;
     }
     pthread_mutex_lock(&g_engine_mutex);
     if (g_active_engine || my_context) {
         pthread_mutex_unlock(&g_engine_mutex);
+        __atomic_store_n(&s_exec_state, 0, __ATOMIC_RELEASE);
         weft_set_error("weft_engine_exec_main: process already owns an engine");
+        weft_exec_write_status(status_fd, -1, EBUSY);
         return WEFT_ERR_BUSY;
     }
     pthread_mutex_unlock(&g_engine_mutex);
 
+    box64env_t saved_env = box64env;
+    int saved_exit_policy = weft_box64_get_exit_policy();
+    const char* saved_guest_name = box64_guest_name;
+    int saved_embedded = box64_weft_embedded_exec;
+    const char* saved_argv0 = box64_weft_exec_argv0;
+    char* const* saved_envp_override = box64_weft_exec_envp;
+    const void* saved_auxv = box64_weft_exec_auxv;
+    size_t saved_stack_size = box64_weft_exec_stack_size;
+
     weft_load_env_defaults();
-    if (c.library_paths && *c.library_paths)
+    if (c.library_paths && *c.library_paths) {
+        if (box64env.ld_library_path)
+            box_free(box64env.ld_library_path);
         box64env.ld_library_path = box_strdup(c.library_paths);
+    }
+    if (BOX64ENV(libgl)) {
+        box_free(BOX64ENV(libgl));
+        BOX64ENV(libgl) = NULL;
+        box64env.is_libgl_overridden = 0;
+    }
     if (c.dynarec == 0 || c.dynarec == 1)
         SET_BOX64ENV(dynarec, c.dynarec);
     SET_BOX64ENV(log, c.trace ? LOG_DEBUG : LOG_NONE);
@@ -904,17 +995,51 @@ int weft_engine_exec_main(const weft_engine_config* cfg, int argc,
     if (!box64_pagesize)
         box64_pagesize = 4096;
     box64_weft_embedded_exec = 1;
+    box64_weft_exec_argv0 = guest_argv0;
+    box64_weft_exec_envp = envp;
+    box64_weft_exec_auxv = auxv;
+    box64_weft_exec_stack_size = c.guest_stack_size;
     weft_box64_set_exit_policy((int)c.exit_policy);
     box64_guest_name = WEFT_GUEST_NAME;
+    weft_signal_helper_configure(1, c.host_dispatch_signal);
 
     x64emu_t* emu = NULL;
     elfheader_t* elf_header = NULL;
-    int rc = initialize(argc, (const char**)argv, (char**)envp, &emu, &elf_header, 1);
+    errno = 0;
+    int rc = initialize(argc, (const char**)argv, (char**)envp, &emu,
+                        &elf_header, 1);
     if (rc != 0 || !emu || !elf_header) {
-        weft_set_error("weft_engine_exec_main: initialize failed");
+        int err = errno ? errno : ENOEXEC;
+        weft_set_error("weft_engine_exec_main: failed to load %s: %s",
+                       argv[1], strerror(err));
+        /* thread_set_emu(NULL) frees any emu bound by initialize(); on failure
+         * initialize leaves *emulator NULL after its own TLS detach. */
+        thread_set_emu(NULL);
+        weft_fini_env_files();
+        guest_alloc_fini();
+        if (my_context)
+            FreeBox64Context(&my_context);
+        weft_signal_helper_configure(0, 0);
+        weft_reset_all_helpers();
+        if (box64env.ld_library_path &&
+            box64env.ld_library_path != saved_env.ld_library_path)
+            box_free(box64env.ld_library_path);
+        box64env = saved_env;
+        weft_box64_set_exit_policy(saved_exit_policy);
+        box64_guest_name = saved_guest_name;
+        box64_weft_embedded_exec = saved_embedded;
+        box64_weft_exec_argv0 = saved_argv0;
+        box64_weft_exec_envp = saved_envp_override;
+        box64_weft_exec_auxv = saved_auxv;
+        box64_weft_exec_stack_size = saved_stack_size;
+        __atomic_store_n(&s_exec_state, 0, __ATOMIC_RELEASE);
+        weft_exec_write_status(status_fd, -1, err);
         return WEFT_ERR_INVALID;
     }
-    return emulate(emu, elf_header);
+    weft_exec_write_status(status_fd, 0, 0);
+    int ret = emulate(emu, elf_header);
+    /* Successful entry is one-shot for the process lifetime; keep state 1. */
+    return ret & 0xff;
 }
 
 void* weft_engine_dlopen(weft_engine* e, const char* path, int mode)
@@ -2110,12 +2235,16 @@ static void weft_engine_callback_bridge_wrapper(x64emu_t* emu, uintptr_t fnc)
     weft_callback_entry_t* rec = (weft_callback_entry_t*)fnc;
     weft_engine* e = rec ? __atomic_load_n(&rec->engine, __ATOMIC_ACQUIRE)
                          : NULL;
-    /* Minimal internal null check only. Unregistering removes and frees the
-     * record; calling a stale bridge pointer afterwards is caller UB (the
-     * box64 alternate mapping cannot be removed, see addAlternate note in
-     * weft_engine_make_callback_bridge). */
-    if (!emu || !rec || !e)
+    /* Stable records live until engine cleanup, so the alternate mapping can
+     * never point at freed memory. An inactive record (after unregister) is
+     * rejected without touching host state; direct calls through a stale
+     * bridge pointer remain caller UB contractually. */
+    if (!emu || !rec || !e ||
+        !__atomic_load_n(&rec->active, __ATOMIC_ACQUIRE)) {
+        if (emu && rec && rec->signature)
+            weft_callback_zero_return(emu, rec->signature);
         return;
+    }
     uint32_t token = __atomic_load_n(&rec->token, __ATOMIC_ACQUIRE);
     weft_engine_callback_dispatch_fn dispatch =
         __atomic_load_n(&e->callback_dispatch, __ATOMIC_ACQUIRE);
@@ -2203,9 +2332,9 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
                 pthread_mutex_unlock(&e->op_lock);
                 return NULL;
             }
-            /* Alias registration / alias unregister retarget: keep the same
-             * active engine bridge brick but let its dispatch token point at
-             * the currently active registry alias entry. */
+            /* Alias registration / unregister retarget or re-register after
+             * invalidation: reuse the stable bridge brick and update its
+             * dispatch token, then mark it active again. */
             if (token != 0 &&
                 token != __atomic_load_n(&it->token, __ATOMIC_ACQUIRE)) {
                 if (weft_callback_token_in_use_locked(e, token, it)) {
@@ -2218,6 +2347,7 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
                 }
                 __atomic_store_n(&it->token, token, __ATOMIC_RELEASE);
             }
+            __atomic_store_n(&it->active, 1, __ATOMIC_RELEASE);
             void* existing = (void*)it->bridge;
             pthread_mutex_unlock(&e->op_lock);
             weft_clear_error();
@@ -2249,6 +2379,7 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
     ne->engine = e;
     ne->host_entry = (void*)host_entry;
     ne->token = token;
+    ne->active = 1;
     uintptr_t br = AddBridge(my_context->system,
                              weft_engine_callback_bridge_wrapper, ne, 0,
                              ne->signature);
@@ -2260,16 +2391,11 @@ void* weft_engine_make_callback_bridge(weft_engine* e, const void* host_entry,
                        "signature \"%s\"", host_entry, signature);
         return NULL;
     }
-    /* Limitation: box64's addAlternate() has no delete and ignores duplicate
-     * host_entry keys. When an earlier callback record is invalidated and
-     * freed, its bridge brick and the alternate mapping host_entry -> old
-     * brick remain in box64's process-global alternate table. Re-registering
-     * the same host_entry + signature allocates a new brick and returns it to
-     * the registry, but guest code that later resolves or dispatches the raw
-     * host_entry may still be routed to the stale old brick whose record has
-     * already been freed; invoking that stale bridge is caller UB. The
-     * residual mapping is an implementation-layer limitation, not a guarantee
-     * that the old bridge remains callable. */
+    /* Callback records and their bridge bricks stay allocated until engine
+     * cleanup, so the process-global alternate mapping host_entry -> bridge
+     * never points at freed memory. Invalidation only marks the record
+     * inactive; re-registration of the same host_entry + signature reuses this
+     * stable record and bridge. */
     addAlternate((void*)host_entry, (void*)br);
     ne->bridge = br;
     ne->next = e->callbacks;
@@ -2315,17 +2441,21 @@ int weft_engine_invalidate_callback_bridge(weft_engine* e,
         return WEFT_ERR_INVALID;
     }
     pthread_mutex_lock(&e->op_lock);
-    for (weft_callback_entry_t** link = &e->callbacks; *link;
-         link = &(*link)->next) {
-        weft_callback_entry_t* it = *link;
+    for (weft_callback_entry_t* it = e->callbacks; it; it = it->next) {
         if (it->host_entry == host_entry &&
             strcmp(it->signature, signature) == 0) {
-            /* Remove and free the record instead of keeping a permanent
-             * tombstone / reactivation slot. Old bridge pointers become
-             * invalid (caller UB), matching transparent bridge lifetime. */
-            *link = it->next;
-            box_free(it->signature);
-            box_free(it);
+            if (!__atomic_load_n(&it->active, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&e->op_lock);
+                weft_set_error("weft_engine_invalidate_callback_bridge: "
+                               "callback bridge already inactive for host "
+                               "entry %p with signature \"%s\"",
+                               host_entry, signature);
+                return WEFT_ERR_NOT_FOUND;
+            }
+            /* Keep the record/bridge stable until engine cleanup so box64's
+             * write-once alternate mapping cannot route to freed memory.
+             * Re-registering the same host_entry+signature reactivates it. */
+            __atomic_store_n(&it->active, 0, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&e->op_lock);
             weft_clear_error();
             return WEFT_OK;

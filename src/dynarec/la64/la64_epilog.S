@@ -16,33 +16,9 @@
 
 la64_epilog:
     // update register -> emu
-    st.d   RAX, Emu, (8 * 0)
-    st.d   RCX, Emu, (8 * 1)
-    st.d   RDX, Emu, (8 * 2)
-    st.d   RBX, Emu, (8 * 3)
-    st.d   RSP, Emu, (8 * 4)
-    st.d   RBP, Emu, (8 * 5)
-    st.d   RSI, Emu, (8 * 6)
-    st.d   RDI, Emu, (8 * 7)
-    st.d   R8,  Emu, (8 * 8)
-    st.d   R9,  Emu, (8 * 9)
-    st.d   R10, Emu, (8 * 10)
-    st.d   R11, Emu, (8 * 11)
-    st.d   R12, Emu, (8 * 12)
-    st.d   R13, Emu, (8 * 13)
-    st.d   R14, Emu, (8 * 14)
-    st.d   R15, Emu, (8 * 15)
-    // restore xFlags from LBT.eflags
-    la.global $r19, cpuext
-    ldptr.d   $r19, $r19, 0
-    andi      $r19, $r19, 1
-    beqz      $r19, 1f
-    ori       $r19, $r0, 0b100011010101
-    andn      Flags, Flags, $r19
-    x86mfflag $r19, 0b111111
-    or        Flags, Flags, $r19
-1:
-    st.d   Flags, Emu, (8 * 16) // xFlags
+    LA64_STORE_GPRS_TO_EMU
+    // restore xFlags from LBT.eflags and store merged EFLAGS
+    LA64_MERGE_AND_STORE_EFLAGS
     st.d   RIP,   Emu, (8 * 17) // put back reg value in emu, including EIP (so $r29 must be EIP now)
     // fallback to epilog_fast now, just restoring saved regs
 la64_epilog_fast:

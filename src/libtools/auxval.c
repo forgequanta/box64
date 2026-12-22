@@ -33,6 +33,11 @@ int init_auxval(int argc, const char **argv, char **env) {
     return 0;
 }
 
+int init_auxval_explicit(const void* auxv) {
+    auxval_start = (uintptr_t*)auxv;
+    return 0;
+}
+
 #ifdef BUILD_LIB
 __attribute__((section(".init_array"))) static void *init_auxval_constructor = &init_auxval;
 #endif

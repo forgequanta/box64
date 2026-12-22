@@ -9,8 +9,10 @@
 #include <setjmp.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
 #include <linux/futex.h>
+#endif
 
 #include "x64_signals.h"
 #include "os.h"
@@ -195,9 +197,13 @@ static void weft_thread_registry_after_fork(void);
 
 void weft_thread_reset_after_fork(void)
 {
+    extern void weft_pthread_once_reset_after_fork(void);
+    extern void alternate_reset_after_fork(void);
     atomic_store_explicit(&g_active_emu_workers, 0, memory_order_relaxed);
     if(my_context)
         my_context->stack_clone_used = 0;
+    weft_pthread_once_reset_after_fork();
+    alternate_reset_after_fork();
     weft_thread_registry_after_fork();
 #ifdef BAD_PKILL
     pthread_mutex_init(&threads_mutex, NULL);
@@ -1274,37 +1280,270 @@ static void* findkey_dtorFct(void* fct)
 
 #undef SUPER
 
-// custom implementation of pthread_once...
-int EXPORT my_pthread_once(x64emu_t* emu, int* once, void* cb)
+/* Guest pthread_once uses glibc-compatible state encoding (0=uninitialized,
+ * 1=in-progress, 2=done) with futex wait/wakeup and cleanup, plus a per-thread
+ * callback frame chain so nested once calls do not clobber each other's
+ * callback context. */
+typedef struct weft_once_frame_s {
+	x64emu_t* emu;
+	void* cb;
+	int* once;
+	int is32;
+	int aborted;
+	struct weft_once_frame_s* prev;
+} weft_once_frame_t;
+
+static __thread weft_once_frame_t* weft_once_top = NULL;
+
+#define WEFT_ONCE_ACTIVE_MAX 2048
+typedef struct weft_once_active_s {
+	int* once;
+	uintptr_t owner;
+	int used;
+} weft_once_active_t;
+
+static pthread_mutex_t g_once_active_lock = PTHREAD_MUTEX_INITIALIZER;
+static weft_once_active_t g_once_active[WEFT_ONCE_ACTIVE_MAX];
+
+static uintptr_t weft_once_owner(void)
 {
-	if(__atomic_load_n(once, __ATOMIC_ACQUIRE)==1)	// quick test first
-		return 0;
-	int expected = 0;
-	if(__atomic_compare_exchange_n(once, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		// can run the function
-		// make some room and align R_RSP before doing the call (maybe it would be simpler to just use Callback functions)
-		Push64(emu, R_RBP); // push rbp
-		R_RBP = R_RSP;      // mov rbp, rsp
-		R_RSP &= ~63LL;
+	return (uintptr_t)pthread_self();
+}
 
-		DynaCall(emu, (uintptr_t)cb, 0);  // using DynaCall, speedup wine 7.21 initialisation
-
-		R_RSP = R_RBP;          // mov rsp, rbp
-		R_RBP = Pop64(emu);     // pop rbp
-		__atomic_store_n(once, 1, __ATOMIC_RELEASE);
+static void weft_once_wake(int* once)
+{
+#if defined(__linux__) && defined(SYS_futex) && defined(FUTEX_WAKE_PRIVATE)
+	if (once)
 		syscall(SYS_futex, once, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-	} else {
-		// nope, function is running, wait until it's done
-		// Never mark the once-control complete early: callers can observe
-		// the done state before the callback's side effects are visible.
-		while(__atomic_load_n(once, __ATOMIC_ACQUIRE)!=1) {
-			if(__atomic_load_n(once, __ATOMIC_ACQUIRE)==2)
-				syscall(SYS_futex, once, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
-			else
-				sched_yield();
+#else
+	(void)once;
+#endif
+}
+
+static void weft_once_active_add(int* once)
+{
+	uintptr_t owner = weft_once_owner();
+	pthread_mutex_lock(&g_once_active_lock);
+	for (int i = 0; i < WEFT_ONCE_ACTIVE_MAX; ++i) {
+		if (g_once_active[i].used &&
+		    g_once_active[i].once == once &&
+		    g_once_active[i].owner == owner) {
+			pthread_mutex_unlock(&g_once_active_lock);
+			return;
 		}
 	}
-	return 0;
+	int added = 0;
+	for (int i = 0; i < WEFT_ONCE_ACTIVE_MAX; ++i) {
+		if (!g_once_active[i].used) {
+			g_once_active[i].once = once;
+			g_once_active[i].owner = owner;
+			g_once_active[i].used = 1;
+			added = 1;
+			break;
+		}
+	}
+	if (!added)
+		printf_log(LOG_NONE,
+		           "weft: pthread_once active table full (%d entries); "
+		           "fork/longjmp recovery may miss a control block\n",
+		           WEFT_ONCE_ACTIVE_MAX);
+	pthread_mutex_unlock(&g_once_active_lock);
+}
+
+static void weft_once_active_remove(int* once)
+{
+	uintptr_t owner = weft_once_owner();
+	pthread_mutex_lock(&g_once_active_lock);
+	for (int i = 0; i < WEFT_ONCE_ACTIVE_MAX; ++i) {
+		if (g_once_active[i].used &&
+		    g_once_active[i].once == once &&
+		    g_once_active[i].owner == owner) {
+			g_once_active[i].used = 0;
+			g_once_active[i].once = NULL;
+			g_once_active[i].owner = 0;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_once_active_lock);
+}
+
+static void weft_once_reset_if_inprogress(int* once);
+static void weft_once_active_remove_all_owner(void);
+
+/* Called from guest longjmp paths: guest longjmp only rewrites emulator state
+ * and does not unwind host pthread_once frames, so mark active callback frames
+ * as aborted and detach the TLS chain. The enclosing my_pthread_once restores
+ * the control block to uninitialized when its host call returns. */
+void weft_pthread_once_abort_thread(void)
+{
+	for (weft_once_frame_t* f = weft_once_top; f; f = f->prev) {
+		f->aborted = 1;
+		weft_once_reset_if_inprogress(f->once);
+	}
+	weft_once_top = NULL;
+	weft_once_active_remove_all_owner();
+}
+
+/* Fork child reset: make controls whose owner vanished in the parent
+ * reusable and reinitialize the inherited active-table lock. */
+void weft_pthread_once_reset_after_fork(void)
+{
+	uintptr_t owner = weft_once_owner();
+	for (int i = 0; i < WEFT_ONCE_ACTIVE_MAX; ++i) {
+		if (g_once_active[i].used && g_once_active[i].owner != owner) {
+			weft_once_reset_if_inprogress(g_once_active[i].once);
+			g_once_active[i].used = 0;
+			g_once_active[i].once = NULL;
+			g_once_active[i].owner = 0;
+		}
+	}
+	pthread_mutex_init(&g_once_active_lock, NULL);
+}
+
+static void weft_once_reset_if_inprogress(int* once)
+{
+	if (!once)
+		return;
+	int expected = 1;
+	if (__atomic_compare_exchange_n(once, &expected, 0, 0,
+	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		weft_once_wake(once);
+}
+
+static void weft_once_active_remove_all_owner(void)
+{
+	uintptr_t owner = weft_once_owner();
+	pthread_mutex_lock(&g_once_active_lock);
+	for (int i = 0; i < WEFT_ONCE_ACTIVE_MAX; ++i) {
+		if (g_once_active[i].used && g_once_active[i].owner == owner) {
+			g_once_active[i].used = 0;
+			g_once_active[i].once = NULL;
+			g_once_active[i].owner = 0;
+		}
+	}
+	pthread_mutex_unlock(&g_once_active_lock);
+}
+
+static void weft_once_unwind_cleanup(void* arg)
+{
+	weft_once_frame_t* f = (weft_once_frame_t*)arg;
+	if (!f)
+		return;
+	f->aborted = 1;
+	weft_once_reset_if_inprogress(f->once);
+	weft_once_active_remove(f->once);
+	if (weft_once_top == f)
+		weft_once_top = f->prev;
+}
+
+static void weft_once_run_callback(weft_once_frame_t* f)
+{
+	x64emu_t* emu = f->emu;
+	uintptr_t oldip = R_RIP;
+	int old_quit = emu->quit;
+	int oldlong = emu->flags.quitonlongjmp;
+	weft_once_active_add(f->once);
+	pthread_cleanup_push(weft_once_unwind_cleanup, f);
+	emu->quit = 0;
+	emu->flags.quitonlongjmp = 1;
+#ifdef BOX32
+	if (f->is32) {
+		Push_32(emu, R_EBP);
+		R_EBP = R_ESP;
+		R_ESP -= 0x200;
+		R_ESP &= ~63LL;
+		DynaCall(emu, (uintptr_t)f->cb, 0);
+		if (oldip == R_RIP) {
+			R_ESP = R_EBP;
+			R_EBP = Pop32(emu);
+		}
+	} else
+#endif
+	{
+		Push64(emu, R_RBP);
+		R_RBP = R_RSP;
+		R_RSP &= ~63LL;
+		DynaCall(emu, (uintptr_t)f->cb, 0);
+		if (oldip == R_RIP) {
+			R_RSP = R_RBP;
+			R_RBP = Pop64(emu);
+		}
+	}
+	emu->quit = old_quit;
+	emu->flags.quitonlongjmp = oldlong;
+	pthread_cleanup_pop(0);
+}
+
+static void weft_once_futex_wait(int* once)
+{
+#if defined(__linux__) && defined(SYS_futex) && defined(FUTEX_WAIT_PRIVATE)
+	if (syscall(SYS_futex, once, FUTEX_WAIT_PRIVATE, 1, NULL, NULL, 0) != 0 &&
+	    errno != EAGAIN && errno != EINTR)
+		sched_yield();
+#else
+	(void)once;
+	sched_yield();
+#endif
+}
+
+int weft_pthread_once_common(x64emu_t* emu, int* once, void* cb, int is32)
+{
+	int saved_errno = errno;
+	if (!emu || !once || !cb ||
+	    ((uintptr_t)once & (sizeof(int) - 1)) != 0) {
+		errno = saved_errno;
+		return EINVAL;
+	}
+	/* Register before the CAS/wait loop so a concurrent fork can always see
+	 * this thread's attempt and reset controls owned by vanished threads. */
+	weft_once_active_add(once);
+	for (;;) {
+		int v = __atomic_load_n(once, __ATOMIC_ACQUIRE);
+		if (v == 2) {
+			weft_once_active_remove(once);
+			errno = saved_errno;
+			return 0;
+		}
+		if (v == 1) {
+			weft_once_futex_wait(once);
+			continue;
+		}
+		if (v != 0) {
+			sched_yield();
+			continue;
+		}
+		int expected = 0;
+		if (!__atomic_compare_exchange_n(once, &expected, 1, 0,
+		                                 __ATOMIC_ACQ_REL,
+		                                 __ATOMIC_ACQUIRE))
+			continue;
+
+		weft_once_frame_t frame;
+		frame.emu = emu;
+		frame.cb = cb;
+		frame.once = once;
+		frame.is32 = is32;
+		frame.aborted = 0;
+		frame.prev = weft_once_top;
+		weft_once_top = &frame;
+
+		weft_once_run_callback(&frame);
+
+		if (weft_once_top == &frame)
+			weft_once_top = frame.prev;
+		weft_once_active_remove(once);
+		if (!frame.aborted) {
+			__atomic_store_n(once, 2, __ATOMIC_RELEASE);
+			weft_once_wake(once);
+		}
+		errno = saved_errno;
+		return 0;
+	}
+}
+
+int EXPORT my_pthread_once(x64emu_t* emu, int* once, void* cb)
+{
+	return weft_pthread_once_common(emu, once, cb, 0);
 }
 EXPORT int my___pthread_once(x64emu_t* emu, void* once, void* cb) __attribute__((alias("my_pthread_once")));
 

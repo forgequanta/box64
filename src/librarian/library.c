@@ -409,41 +409,74 @@ static int loadEmulatedLib(const char* libname, library_t *lib, box64context_t* 
     return 0;
 }
 
+static int weft_lib_candidate_exists(const char* path)
+{
+    struct stat st;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
 static void initEmulatedLib(const char* path, library_t *lib, box64context_t* context, elfheader_t* verneeded, path_collection_t* rpath)
 {
     char libname[MAX_PATH];
-    strcpy(libname, path);
-    int found = box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname);
-    if(found)
-        if(loadEmulatedLib(libname, lib, context, verneeded))
-            return;
+    int saw_nonelf = 0;
+    /* Bare names must resolve through RPATH/box64_ld_lib only; do not probe
+     * the current working directory implicitly (explicit library_paths must
+     * be the sole non-ELF search source, while the default path list already
+     * contains "." when default searching is enabled). */
+    if (strchr(path, '/')) {
+        strcpy(libname, path);
+        int found = box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname);
+        if(found) {
+            if(loadEmulatedLib(libname, lib, context, verneeded))
+                return;
+            saw_nonelf = 1;
+        } else if (weft_lib_candidate_exists(libname)) {
+            saw_nonelf = 1;
+        }
+    }
     if(!strchr(path, '/')) {
         if(rpath) {
             for(int i=0; i<rpath->size; ++i)
             {
                 strcpy(libname, rpath->paths[i]);
                 strcat(libname, path);
-                if(box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname))
+                int found = box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname);
+                if(found) {
                     if(loadEmulatedLib(libname, lib, context, verneeded))
                         return;
+                    saw_nonelf = 1;
+                } else if (weft_lib_candidate_exists(libname)) {
+                    saw_nonelf = 1;
+                }
             }
         }
         for(int i=0; i<context->box64_ld_lib.size; ++i)
         {
             strcpy(libname, context->box64_ld_lib.paths[i]);
             strcat(libname, path);
-            if(box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname))
+            int found = box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname);
+            if(found) {
                 if(loadEmulatedLib(libname, lib, context, verneeded))
                     return;
+                saw_nonelf = 1;
+            } else if (weft_lib_candidate_exists(libname)) {
+                saw_nonelf = 1;
+            }
             // also try x86_64 variant
             strcpy(libname, context->box64_ld_lib.paths[i]);
             strcat(libname, box64_is32bits?"i386/":"x86_64/");
             strcat(libname, path);
-            if(box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname))
+            found = box64_is32bits?FileIsX86ELF(libname):FileIsX64ELF(libname);
+            if(found) {
                 if(loadEmulatedLib(libname, lib, context, verneeded))
                     return;
+                saw_nonelf = 1;
+            } else if (weft_lib_candidate_exists(libname)) {
+                saw_nonelf = 1;
+            }
         }
     }
+    errno = saw_nonelf ? ENOEXEC : ENOENT;
 }
 
 static void initDummyLib(library_t *lib)

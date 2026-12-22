@@ -67,6 +67,9 @@ extern const char *const sys_siglist[] __asm__("__sys_siglist");
 #include <error.h>
 #include <sched.h>
 #include <dirent.h>
+#include <elf.h>
+#include <stdint.h>
+#include "../../libweft/weft_exec_protocol.h"
 #undef LOG_INFO
 #undef LOG_DEBUG
 
@@ -3541,134 +3544,1089 @@ static char** spawn_env_with_arg0(char* const envp[], const char* name, const ch
     return ret;
 }
 
-/* Embedded Weft guest-exec environment.
- *
- * When my_context->no_main_elf is set (Weft engine hosting a host process),
- * x86_64 ELF execve/posix_spawn must launch Weft's guest-exec launcher instead
- * of re-executing the host binary. The launcher needs the same library search
- * configuration as the parent engine; pass it via private WEFT_EXEC_*
- * variables so the helper process need not read host BOX64_* settings. */
 extern int box64_weft_embedded_exec;
 
-typedef struct weft_child_env_s {
-    char** envp;
-    char* strings[6];
-    int count;
-} weft_child_env_t;
+/* ------------------------------------------------------------------------- */
+/* Embedded Weft guest exec (private structured config + weft-exec helper)   */
+/* ------------------------------------------------------------------------- */
 
-static void weft_child_env_free(weft_child_env_t* e)
-{
-    if (!e)
-        return;
-    for (int i = 0; i < e->count; ++i)
-        box_free(e->strings[i]);
-    box_free(e->envp);
-    memset(e, 0, sizeof(*e));
-}
+#define WEFT_EM_X86_64 62
+#define WEFT_EM_LOONGARCH 258
 
-static int weft_env_key_matches(const char* entry, const char* key)
+static int weft_gexec_is_embedded(x64emu_t* emu)
 {
-    size_t n = strlen(key);
-    return entry && !strncmp(entry, key, n) && entry[n] == '=';
-}
-
-static char* weft_make_env_string(const char* key, const char* value)
-{
-    size_t n = strlen(key) + 1 + strlen(value) + 1;
-    char* s = (char*)box_malloc(n);
-    snprintf(s, n, "%s=%s", key, value);
-    return s;
-}
-
-static int weft_embedded_x64_exec(x64emu_t* emu, int x64)
-{
-    return x64 && emu && emu->context &&
+    return emu && emu->context &&
            (emu->context->no_main_elf || box64_weft_embedded_exec);
 }
 
-static int weft_child_env_build(weft_child_env_t* out, char* const base[],
-                                const char* arg0)
+static int weft_gexec_has_custom_policy(void)
 {
-    static const char* const keys[] = {
-        "WEFT_EXEC_LIBRARY_PATHS",
-        "WEFT_EXEC_DYNAREC",
-        "WEFT_EXEC_TRACE",
-        "WEFT_EXEC_EXIT_POLICY",
-        "BOX64_ARG0",
-    };
-    memset(out, 0, sizeof(*out));
-    if (!base)
-        base = environ;
-    size_t kept = 0;
-    if (base) {
-        for (size_t i = 0; base[i]; ++i) {
-            int skip = 0;
-            for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
-                if (weft_env_key_matches(base[i], keys[k])) {
-                    skip = 1;
-                    break;
-                }
-            if (!skip)
-                ++kept;
-        }
-    }
+    if (!my_context)
+        return 0;
+    if (!my_context->weft_library_policy)
+        return 0;
+    if (my_context->weft_library_policy ==
+        (void*)weft_default_library_policy)
+        return 0;
+    return !my_context->weft_library_policy_is_default;
+}
 
-    char* lib_paths = NULL;
-    if (my_context && my_context->box64_ld_lib.size > 0) {
-        size_t total = 1;
-        for (int i = 0; i < my_context->box64_ld_lib.size; ++i)
-            total += strlen(my_context->box64_ld_lib.paths[i]) + 1;
-        lib_paths = (char*)box_malloc(total);
-        lib_paths[0] = '\0';
-        for (int i = 0; i < my_context->box64_ld_lib.size; ++i) {
-            if (i)
-                strcat(lib_paths, ":");
-            strcat(lib_paths, my_context->box64_ld_lib.paths[i]);
-        }
+static char** weft_gexec_environment(x64emu_t* emu, char* const envp[])
+{
+    (void)emu;
+    if (envp)
+        return (char**)envp;
+    if (my_context) {
+        if (my_environ && my_environ != my_context->envv)
+            return my_environ;
+        if (my__environ && my__environ != my_context->envv)
+            return my__environ;
+        if (my___environ && my___environ != my_context->envv)
+            return my___environ;
+        if (my_context->envv)
+            return my_context->envv;
     }
-    int extra = 4 + (lib_paths ? 1 : 0) + (arg0 ? 1 : 0);
-    out->envp = (char**)box_calloc(kept + (size_t)extra + 1, sizeof(char*));
-    if (!out->envp) {
-        if (lib_paths)
-            box_free(lib_paths);
+    return environ;
+}
+
+static const char* weft_gexec_env_get(char* const envp[], const char* name)
+{
+    size_t n = strlen(name);
+    if (!envp)
+        return NULL;
+    for (size_t i = 0; envp[i]; ++i) {
+        if (!strncmp(envp[i], name, n) && envp[i][n] == '=')
+            return envp[i] + n + 1;
+    }
+    return NULL;
+}
+
+typedef struct weft_gexec_buf {
+    unsigned char* data;
+    size_t len;
+    size_t cap;
+} weft_gexec_buf_t;
+
+static void weft_gexec_buf_free(weft_gexec_buf_t* b)
+{
+    if (!b)
+        return;
+    free(b->data);
+    b->data = NULL;
+    b->len = b->cap = 0;
+}
+
+static int weft_gexec_buf_need(weft_gexec_buf_t* b, size_t add)
+{
+    if (add > WEFT_EXEC_PROTO_MAX || b->len > WEFT_EXEC_PROTO_MAX - add) {
+        errno = E2BIG;
         return -1;
     }
-    size_t pos = 0;
-    if (base) {
-        for (size_t i = 0; base[i]; ++i) {
-            int skip = 0;
-            for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k)
-                if (weft_env_key_matches(base[i], keys[k])) {
-                    skip = 1;
-                    break;
+    size_t need = b->len + add;
+    if (need > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 4096;
+        while (ncap < need)
+            ncap *= 2;
+        if (ncap > WEFT_EXEC_PROTO_MAX)
+            ncap = WEFT_EXEC_PROTO_MAX;
+        unsigned char* nd = (unsigned char*)realloc(b->data, ncap);
+        if (!nd) {
+            errno = ENOMEM;
+            return -1;
+        }
+        b->data = nd;
+        b->cap = ncap;
+    }
+    return 0;
+}
+
+static int weft_gexec_buf_append(weft_gexec_buf_t* b, const void* p, size_t n)
+{
+    if (weft_gexec_buf_need(b, n) != 0)
+        return -1;
+    if (n)
+        memcpy(b->data + b->len, p, n);
+    b->len += n;
+    return 0;
+}
+
+static int weft_gexec_buf_u32(weft_gexec_buf_t* b, uint32_t v)
+{
+    return weft_gexec_buf_append(b, &v, sizeof(v));
+}
+
+static int weft_gexec_buf_string(weft_gexec_buf_t* b, const char* s)
+{
+    size_t n = s ? strlen(s) : 0;
+    if (weft_gexec_buf_u32(b, (uint32_t)n) != 0)
+        return -1;
+    if (n && weft_gexec_buf_append(b, s, n) != 0)
+        return -1;
+    char z = '\0';
+    return weft_gexec_buf_append(b, &z, 1);
+}
+
+static int weft_gexec_build_payload(const char* target, const char* argv0,
+                                    char* const argv[], char* const envp[],
+                                    const char* libpaths, uint32_t flags,
+                                    size_t guest_stack_size,
+                                    weft_gexec_buf_t* out)
+{
+    weft_exec_proto_header_t h;
+    memset(&h, 0, sizeof(h));
+    h.magic = WEFT_EXEC_PROTO_MAGIC;
+    h.version = WEFT_EXEC_PROTO_VERSION;
+    h.flags = flags;
+    h.guest_stack_size = (guest_stack_size <= 0xffffffffULL)
+                             ? (uint32_t)guest_stack_size
+                             : 0;
+    h.path_len = (uint32_t)strlen(target);
+    h.libpaths_len = (uint32_t)(libpaths ? strlen(libpaths) : 0);
+    h.argv0_len = (uint32_t)(argv0 ? strlen(argv0) : 0);
+    uint32_t argc = 0, envc = 0;
+    if (argv)
+        while (argv[argc])
+            ++argc;
+    if (envp)
+        while (envp[envc])
+            ++envc;
+    if (argc == 0 || argc > 65536 || envc > 65536) {
+        errno = E2BIG;
+        return -1;
+    }
+    h.argc = argc;
+    h.envc = envc;
+    memset(out, 0, sizeof(*out));
+    if (weft_gexec_buf_append(out, &h, sizeof(h)) != 0)
+        return -1;
+    char z = '\0';
+    if (weft_gexec_buf_append(out, target, h.path_len) != 0 ||
+        weft_gexec_buf_append(out, &z, 1) != 0)
+        goto fail;
+    if (h.libpaths_len &&
+        weft_gexec_buf_append(out, libpaths, h.libpaths_len) != 0)
+        goto fail;
+    if (weft_gexec_buf_append(out, &z, 1) != 0)
+        goto fail;
+    if (h.argv0_len && weft_gexec_buf_append(out, argv0, h.argv0_len) != 0)
+        goto fail;
+    if (weft_gexec_buf_append(out, &z, 1) != 0)
+        goto fail;
+    for (uint32_t i = 0; i < argc; ++i) {
+        if (weft_gexec_buf_string(out, argv[i]) != 0)
+            goto fail;
+    }
+    for (uint32_t i = 0; i < envc; ++i) {
+        if (weft_gexec_buf_string(out, envp[i]) != 0)
+            goto fail;
+    }
+    return 0;
+fail:
+    weft_gexec_buf_free(out);
+    return -1;
+}
+
+static int weft_gexec_raise_fd(int fd, int min_fd)
+{
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, min_fd);
+    if (nfd < 0)
+        return -1;
+    close(fd);
+    return nfd;
+}
+
+static int weft_gexec_write_config(const weft_gexec_buf_t* buf, int* out_fd)
+{
+    int fd = -1;
+#ifdef __NR_memfd_create
+    fd = (int)syscall(__NR_memfd_create, "weft-exec-config", 1 /* CLOEXEC */);
+#endif
+    if (fd < 0) {
+        char tmpl[] = "/tmp/weft-exec-XXXXXX";
+        fd = mkstemp(tmpl);
+        if (fd < 0)
+            return -1;
+        unlink(tmpl);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    size_t off = 0;
+    while (off < buf->len) {
+        ssize_t n = write(fd, buf->data + off, buf->len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            int e = errno;
+            close(fd);
+            errno = e;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    int raised = weft_gexec_raise_fd(fd, 100);
+    if (raised < 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    *out_fd = raised;
+    return 0;
+}
+
+static int weft_gexec_helper_path(x64emu_t* emu, char** out)
+{
+    const char* p = (emu && emu->context) ? emu->context->box64path : NULL;
+    if (!p || !*p) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (access(p, X_OK) != 0)
+        return -1;
+    char* dup = strdup(p);
+    if (!dup) {
+        errno = ENOMEM;
+        return -1;
+    }
+    *out = dup;
+    return 0;
+}
+
+static int weft_gexec_join_libpaths(char** out)
+{
+    *out = NULL;
+    if (!my_context || my_context->box64_ld_lib.size <= 0)
+        return 0;
+    size_t total = 1;
+    for (int i = 0; i < my_context->box64_ld_lib.size; ++i)
+        total += strlen(my_context->box64_ld_lib.paths[i]) + 1;
+    char* s = (char*)malloc(total);
+    if (!s) {
+        errno = ENOMEM;
+        return -1;
+    }
+    s[0] = '\0';
+    for (int i = 0; i < my_context->box64_ld_lib.size; ++i) {
+        if (i)
+            strcat(s, ":");
+        strcat(s, my_context->box64_ld_lib.paths[i]);
+    }
+    *out = s;
+    return 0;
+}
+
+static int weft_gexec_check_file(const char* path, struct stat* st)
+{
+    if (stat(path, st) != 0)
+        return -1;
+    if (S_ISDIR(st->st_mode) || !S_ISREG(st->st_mode)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (st->st_mode & (S_ISUID | S_ISGID)) {
+        errno = EPERM;
+        return -1;
+    }
+    if (access(path, X_OK) != 0)
+        return -1;
+    return 0;
+}
+
+static int weft_gexec_read_head(const char* path, unsigned char* head,
+                                size_t cap)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, head, cap);
+    int e = errno;
+    close(fd);
+    if (n < 0) {
+        errno = e;
+        return -1;
+    }
+    return (int)n;
+}
+
+static int weft_gexec_elf_machine(const unsigned char* head, int n)
+{
+    if (n < 20 || memcmp(head, "\x7f""ELF", 4) != 0)
+        return -1;
+    if (head[4] != 2) /* 64-bit only */
+        return -1;
+    return (head[18] & 0xff) | ((head[19] & 0xff) << 8);
+}
+
+typedef struct weft_gexec_res {
+    int is_guest;
+    char* target;
+    /* Arguments inserted between the final interpreter path and the original
+     * argv[1..]: shebang optional args and intermediate script filenames in
+     * kernel binfmt_script order (innermost first). */
+    char** args;
+    size_t nargs;
+    size_t args_cap;
+} weft_gexec_res_t;
+
+static void weft_gexec_res_free(weft_gexec_res_t* r)
+{
+    if (!r)
+        return;
+    free(r->target);
+    for (size_t i = 0; i < r->nargs; ++i)
+        free(r->args[i]);
+    free(r->args);
+    memset(r, 0, sizeof(*r));
+}
+
+static int weft_gexec_args_append(weft_gexec_res_t* r, const char* s)
+{
+    if (r->nargs == r->args_cap) {
+        size_t ncap = r->args_cap ? r->args_cap * 2 : 4;
+        char** na = (char**)realloc(r->args, ncap * sizeof(char*));
+        if (!na) {
+            errno = ENOMEM;
+            return -1;
+        }
+        r->args = na;
+        r->args_cap = ncap;
+    }
+    char* dup = strdup(s);
+    if (!dup) {
+        errno = ENOMEM;
+        return -1;
+    }
+    r->args[r->nargs++] = dup;
+    return 0;
+}
+
+static int weft_gexec_dep_exists(const char* soname, const char* rpaths,
+                                 const char* target_dir)
+{
+    if (!my_context)
+        return 1;
+    if (my_context->weft_library_policy) {
+        int (*policy)(void*, const char*, const char*) =
+            (int (*)(void*, const char*, const char*))
+                my_context->weft_library_policy;
+        int dec = policy(my_context->weft_library_policy_user, NULL, soname);
+        if (dec == 1)
+            return 1; /* wrapped host library: no x86 file needed */
+    } else if (weft_default_library_policy(NULL, NULL, soname) == 1) {
+        return 1;
+    }
+    char cand[PATH_MAX];
+    if (rpaths && *rpaths) {
+        const char* p = rpaths;
+        while (*p) {
+            const char* colon = strchr(p, ':');
+            size_t n = colon ? (size_t)(colon - p) : strlen(p);
+            char dir[PATH_MAX];
+            if (n == 0) {
+                if (target_dir && snprintf(dir, sizeof(dir), "%s", target_dir) <
+                    (int)sizeof(dir)) {
+                    if (snprintf(cand, sizeof(cand), "%s/%s", dir, soname) <
+                        (int)sizeof(cand) && access(cand, R_OK) == 0)
+                        return 1;
                 }
-            if (!skip)
-                out->envp[pos++] = base[i];
+            } else {
+                char raw[PATH_MAX];
+                if (n < sizeof(raw)) {
+                    memcpy(raw, p, n);
+                    raw[n] = '\0';
+                    const char* expanded = raw;
+                    char with_origin[PATH_MAX];
+                    if (strncmp(raw, "$ORIGIN", 7) == 0 && target_dir) {
+                        if (snprintf(with_origin, sizeof(with_origin), "%s%s",
+                                     target_dir, raw + 7) <
+                            (int)sizeof(with_origin))
+                            expanded = with_origin;
+                    } else if (strncmp(raw, "${ORIGIN}", 9) == 0 &&
+                               target_dir) {
+                        if (snprintf(with_origin, sizeof(with_origin), "%s%s",
+                                     target_dir, raw + 9) <
+                            (int)sizeof(with_origin))
+                            expanded = with_origin;
+                    }
+                    for (int i = 0; i < my_context->box64_ld_lib.size; ++i) {
+                        if (snprintf(cand, sizeof(cand), "%s/%s",
+                                     my_context->box64_ld_lib.paths[i],
+                                     soname) < (int)sizeof(cand) &&
+                            access(cand, R_OK) == 0)
+                            return 1;
+                    }
+                    if (snprintf(cand, sizeof(cand), "%s/%s", expanded,
+                                 soname) < (int)sizeof(cand) &&
+                        access(cand, R_OK) == 0)
+                        return 1;
+                }
+            }
+            if (!colon)
+                break;
+            p = colon + 1;
         }
     }
-    if (lib_paths) {
-        out->strings[out->count++] =
-            weft_make_env_string("WEFT_EXEC_LIBRARY_PATHS", lib_paths);
-        box_free(lib_paths);
+    for (int i = 0; i < my_context->box64_ld_lib.size; ++i) {
+        if (snprintf(cand, sizeof(cand), "%s/%s",
+                     my_context->box64_ld_lib.paths[i], soname) <
+            (int)sizeof(cand)) {
+            if (access(cand, R_OK) == 0)
+                return 1;
+        }
     }
-    out->strings[out->count++] = weft_make_env_string(
-        "WEFT_EXEC_DYNAREC", BOX64ENV(dynarec) ? "1" : "0");
-    out->strings[out->count++] = weft_make_env_string(
-        "WEFT_EXEC_TRACE", (BOX64ENV(log) > LOG_NONE) ? "1" : "0");
-    /* Guest helpers run as normal Linux processes: exit(0) must terminate the
-     * helper, unlike the parent Electron process which may use WEFT_EXIT_PARK. */
-    out->strings[out->count++] =
-        weft_make_env_string("WEFT_EXEC_EXIT_POLICY", "0");
-    if (arg0)
-        out->strings[out->count++] = weft_make_env_string("BOX64_ARG0", arg0);
-    for (int i = 0; i < out->count; ++i)
-        out->envp[pos++] = out->strings[i];
-    out->envp[pos] = NULL;
     return 0;
+}
+
+static int weft_gexec_range_ok(uint64_t off, uint64_t len, uint64_t size)
+{
+    return off <= size && len <= size - off;
+}
+
+static int weft_gexec_check_deps(const char* path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+        close(fd);
+        errno = ENOEXEC;
+        return -1;
+    }
+    size_t fsize = (size_t)st.st_size;
+    void* map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED)
+        return -1;
+    const unsigned char* base = (const unsigned char*)map;
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)map;
+    int rc = 0;
+    if (eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh->e_phentsize != sizeof(Elf64_Phdr) ||
+        eh->e_phnum == 0 || eh->e_phnum > 65535 ||
+        !weft_gexec_range_ok(eh->e_phoff,
+                             (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr),
+                             fsize)) {
+        rc = -1;
+        errno = ENOEXEC;
+        goto out;
+    }
+    const Elf64_Phdr* ph = (const Elf64_Phdr*)(base + eh->e_phoff);
+    const Elf64_Phdr* dynph = NULL;
+    for (int i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type == PT_DYNAMIC) {
+            dynph = &ph[i];
+            break;
+        }
+    }
+    if (!dynph)
+        goto out;
+    if (!weft_gexec_range_ok(dynph->p_offset, dynph->p_filesz, fsize)) {
+        rc = -1;
+        errno = ENOEXEC;
+        goto out;
+    }
+    const Elf64_Dyn* dyn = (const Elf64_Dyn*)(base + dynph->p_offset);
+    size_t ndyn = dynph->p_filesz / sizeof(Elf64_Dyn);
+    uint64_t strtab = 0, strsz = 0;
+    uint64_t rpath_off = UINT64_MAX, runpath_off = UINT64_MAX;
+    for (size_t i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; ++i) {
+        if (dyn[i].d_tag == DT_STRTAB)
+            strtab = dyn[i].d_un.d_ptr;
+        else if (dyn[i].d_tag == DT_STRSZ)
+            strsz = dyn[i].d_un.d_val;
+        else if (dyn[i].d_tag == DT_RPATH)
+            rpath_off = dyn[i].d_un.d_val;
+        else if (dyn[i].d_tag == DT_RUNPATH)
+            runpath_off = dyn[i].d_un.d_val;
+    }
+    uint64_t stroff = UINT64_MAX;
+    for (int i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type == PT_LOAD && strtab >= ph[i].p_vaddr &&
+            (strtab - ph[i].p_vaddr) < ph[i].p_memsz) {
+            uint64_t delta = strtab - ph[i].p_vaddr;
+            if (delta <= UINT64_MAX - ph[i].p_offset) {
+                uint64_t off = ph[i].p_offset + delta;
+                if (weft_gexec_range_ok(off, strsz, fsize))
+                    stroff = off;
+            }
+            break;
+        }
+    }
+    if (stroff == UINT64_MAX) {
+        rc = -1;
+        errno = ENOEXEC;
+        goto out;
+    }
+    char rpaths[PATH_MAX * 2];
+    rpaths[0] = '\0';
+    uint64_t rp = runpath_off != UINT64_MAX ? runpath_off : rpath_off;
+    if (rp != UINT64_MAX && rp < strsz) {
+        const char* rstr = (const char*)(base + stroff + rp);
+        size_t remain = (size_t)(strsz - rp);
+        const char* nul = memchr(rstr, '\0', remain);
+        if (!nul) {
+            rc = -1;
+            errno = ENOEXEC;
+            goto out;
+        }
+        size_t rlen = (size_t)(nul - rstr);
+        if (rlen >= sizeof(rpaths))
+            rlen = sizeof(rpaths) - 1;
+        memcpy(rpaths, rstr, rlen);
+        rpaths[rlen] = '\0';
+    }
+    char target_dir[PATH_MAX];
+    if (snprintf(target_dir, sizeof(target_dir), "%s", path) <
+        (int)sizeof(target_dir)) {
+        char* slash = strrchr(target_dir, '/');
+        if (slash) {
+            if (slash == target_dir)
+                slash[1] = '\0';
+            else
+                *slash = '\0';
+        } else {
+            target_dir[0] = '.';
+            target_dir[1] = '\0';
+        }
+    } else {
+        target_dir[0] = '.';
+        target_dir[1] = '\0';
+    }
+    for (size_t i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; ++i) {
+        if (dyn[i].d_tag != DT_NEEDED)
+            continue;
+        uint64_t off = dyn[i].d_un.d_val;
+        if (off >= strsz) {
+            rc = -1;
+            errno = ENOEXEC;
+            goto out;
+        }
+        const char* name = (const char*)(base + stroff + off);
+        if (!memchr(name, '\0', (size_t)(strsz - off))) {
+            rc = -1;
+            errno = ENOEXEC;
+            goto out;
+        }
+        if (!weft_gexec_dep_exists(name, rpaths, target_dir)) {
+            rc = -1;
+            errno = ENOENT;
+            goto out;
+        }
+    }
+out:
+    munmap(map, fsize);
+    return rc;
+}
+
+static int weft_gexec_resolve(x64emu_t* emu, const char* path_in, int depth,
+                              weft_gexec_res_t* out)
+{
+    memset(out, 0, sizeof(*out));
+    if (depth > 4) {
+        errno = ELOOP;
+        return -1;
+    }
+    const char* path = path_in;
+    char resolved_self[PATH_MAX];
+    if (isProcSelf(path_in, "exe")) {
+        if ((!box64_weft_embedded_exec &&
+             emu->context->no_main_elf) ||
+            !emu->context->fullpath) {
+            errno = ENOEXEC;
+            return -1;
+        }
+        if (snprintf(resolved_self, sizeof(resolved_self), "%s",
+                     emu->context->fullpath) >= (int)sizeof(resolved_self)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        path = resolved_self;
+    }
+    struct stat st;
+    if (weft_gexec_check_file(path, &st) != 0)
+        return -1;
+    unsigned char head[4096];
+    int n = weft_gexec_read_head(path, head, sizeof(head));
+    if (n < 0)
+        return -1;
+    int mach = weft_gexec_elf_machine(head, n);
+    if (mach >= 0) {
+        if (mach == WEFT_EM_X86_64) {
+            if (weft_gexec_check_deps(path) != 0)
+                return -1;
+            out->is_guest = 1;
+            out->target = strdup(path);
+            if (!out->target) {
+                errno = ENOMEM;
+                return -1;
+            }
+            return 0;
+        }
+        if (mach == WEFT_EM_LOONGARCH) {
+            out->is_guest = 0;
+            out->target = strdup(path);
+            if (!out->target) {
+                errno = ENOMEM;
+                return -1;
+            }
+            return 0;
+        }
+        errno = ENOEXEC;
+        return -1;
+    }
+    if (n >= 2 && head[0] == '#' && head[1] == '!') {
+        size_t i = 2;
+        while (i < (size_t)n && (head[i] == ' ' || head[i] == '\t'))
+            ++i;
+        char interp[PATH_MAX];
+        size_t ilen = 0;
+        while (i < (size_t)n && head[i] != ' ' && head[i] != '\t' &&
+               head[i] != '\r' && head[i] != '\n') {
+            if (ilen + 1 >= sizeof(interp)) {
+                errno = ENAMETOOLONG;
+                return -1;
+            }
+            interp[ilen++] = (char)head[i++];
+        }
+        interp[ilen] = '\0';
+        if (ilen == 0) {
+            errno = ENOEXEC;
+            return -1;
+        }
+        while (i < (size_t)n && (head[i] == ' ' || head[i] == '\t'))
+            ++i;
+        char opt[512];
+        size_t olen = 0;
+        int complete_line = 0;
+        while (i < (size_t)n) {
+            if (head[i] == '\r' || head[i] == '\n') {
+                complete_line = 1;
+                break;
+            }
+            if (olen + 1 >= sizeof(opt)) {
+                errno = ENOEXEC;
+                return -1;
+            }
+            opt[olen++] = (char)head[i];
+            ++i;
+        }
+        if (!complete_line && n >= (int)sizeof(head)) {
+            /* Shebang line longer than our header buffer / truncated. */
+            errno = ENOEXEC;
+            return -1;
+        }
+        while (olen > 0 && (opt[olen - 1] == ' ' || opt[olen - 1] == '\t'))
+            --olen;
+        opt[olen] = '\0';
+        if (!strcmp(interp, path)) {
+            errno = ELOOP;
+            return -1;
+        }
+        struct stat ist;
+        if (weft_gexec_check_file(interp, &ist) != 0)
+            return -1;
+        unsigned char ih[4096];
+        int in = weft_gexec_read_head(interp, ih, sizeof(ih));
+        if (in < 0)
+            return -1;
+        int imach = weft_gexec_elf_machine(ih, in);
+        if (imach == WEFT_EM_X86_64) {
+            if (weft_gexec_check_deps(interp) != 0)
+                return -1;
+            out->is_guest = 1;
+            out->target = strdup(interp);
+            if (!out->target) {
+                errno = ENOMEM;
+                return -1;
+            }
+            if ((olen && weft_gexec_args_append(out, opt) != 0) ||
+                weft_gexec_args_append(out, path) != 0) {
+                weft_gexec_res_free(out);
+                return -1;
+            }
+            return 0;
+        }
+        if (imach == WEFT_EM_LOONGARCH) {
+            out->is_guest = 0;
+            out->target = strdup(path);
+            if (!out->target) {
+                errno = ENOMEM;
+                return -1;
+            }
+            return 0;
+        }
+        if (in >= 2 && ih[0] == '#' && ih[1] == '!') {
+            if (depth >= 4) {
+                errno = ELOOP;
+                return -1;
+            }
+            weft_gexec_res_t sub;
+            if (weft_gexec_resolve(emu, interp, depth + 1, &sub) != 0)
+                return -1;
+            if (!sub.is_guest) {
+                weft_gexec_res_free(&sub);
+                out->is_guest = 0;
+                out->target = strdup(path);
+                if (!out->target) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+                return 0;
+            }
+            out->is_guest = 1;
+            out->target = strdup(sub.target);
+            if (!out->target) {
+                errno = ENOMEM;
+                weft_gexec_res_free(&sub);
+                return -1;
+            }
+            for (size_t k = 0; k < sub.nargs; ++k) {
+                if (weft_gexec_args_append(out, sub.args[k]) != 0) {
+                    weft_gexec_res_free(&sub);
+                    weft_gexec_res_free(out);
+                    return -1;
+                }
+            }
+            weft_gexec_res_free(&sub);
+            if ((olen && weft_gexec_args_append(out, opt) != 0) ||
+                weft_gexec_args_append(out, path) != 0) {
+                weft_gexec_res_free(out);
+                return -1;
+            }
+            return 0;
+        }
+        errno = ENOEXEC;
+        return -1;
+    }
+    errno = ENOEXEC;
+    return -1;
+}
+
+static char** weft_gexec_script_argv(const weft_gexec_res_t* r,
+                                     char* const argv_in[])
+{
+    uint32_t n = 0;
+    if (argv_in)
+        while (argv_in[n])
+            ++n;
+    uint32_t cap = 1 + (uint32_t)r->nargs + (n > 1 ? n - 1 : 0);
+    char** out = (char**)calloc((size_t)cap + 1, sizeof(char*));
+    if (!out) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    uint32_t idx = 0;
+    out[idx] = strdup(r->target);
+    if (!out[idx])
+        goto oom;
+    ++idx;
+    for (size_t i = 0; i < r->nargs; ++i) {
+        out[idx] = strdup(r->args[i]);
+        if (!out[idx])
+            goto oom;
+        ++idx;
+    }
+    for (uint32_t i = 1; i < n; ++i) {
+        out[idx] = strdup(argv_in[i]);
+        if (!out[idx])
+            goto oom;
+        ++idx;
+    }
+    out[idx] = NULL;
+    return out;
+oom:
+    for (uint32_t i = 0; out[i]; ++i)
+        free(out[i]);
+    free(out);
+    errno = ENOMEM;
+    return NULL;
+}
+
+static int weft_gexec_find_in_path(char* const envp[], const char* file,
+                                   char** out_path)
+{
+    *out_path = NULL;
+    if (strchr(file, '/')) {
+        char* d = strdup(file);
+        if (!d) {
+            errno = ENOMEM;
+            return -1;
+        }
+        *out_path = d;
+        return 0;
+    }
+    const char* path = weft_gexec_env_get(envp, "PATH");
+    if (!path)
+        path = "/bin:/usr/bin";
+    int last_err = ENOENT;
+    const char* p = path;
+    for (;;) {
+        const char* colon = strchr(p, ':');
+        size_t n = colon ? (size_t)(colon - p) : strlen(p);
+        char cand[PATH_MAX];
+        int ok = 0;
+        if (n == 0) {
+            if (snprintf(cand, sizeof(cand), "%s", file) < (int)sizeof(cand))
+                ok = 1;
+        } else if (n < sizeof(cand) &&
+                   strlen(file) + 1 < sizeof(cand) - n) {
+            memcpy(cand, p, n);
+            cand[n] = '/';
+            strcpy(cand + n + 1, file);
+            ok = 1;
+        } else {
+            last_err = ENAMETOOLONG;
+        }
+        if (ok) {
+            struct stat st;
+            if (stat(cand, &st) == 0) {
+                if (!S_ISDIR(st.st_mode) && S_ISREG(st.st_mode) &&
+                    (st.st_mode & 0111) && access(cand, X_OK) == 0) {
+                    char* d = strdup(cand);
+                    if (!d) {
+                        errno = ENOMEM;
+                        return -1;
+                    }
+                    *out_path = d;
+                    return 0;
+                }
+                last_err = EACCES;
+            } else {
+                int e = errno;
+                if (e == EACCES || e == EPERM)
+                    last_err = EACCES;
+                else if (e == ENAMETOOLONG)
+                    last_err = ENAMETOOLONG;
+            }
+        }
+        if (!colon)
+            break;
+        p = colon + 1;
+    }
+    errno = last_err;
+    return -1;
+}
+
+static int weft_gexec_spawn_guest(x64emu_t* emu, const char* target,
+                                  const char* argv0, char* const argv[],
+                                  char* const envp_in[],
+                                  const posix_spawn_file_actions_t* actions,
+                                  const posix_spawnattr_t* attrp,
+                                  int is_spawn, pid_t* pid_out)
+{
+    char* helper = NULL;
+    char* libpaths = NULL;
+    char** envp = weft_gexec_environment(emu, envp_in);
+    if (is_spawn && pid_out)
+        *pid_out = 0;
+    if (weft_gexec_helper_path(emu, &helper) != 0)
+        return -1;
+    if (weft_gexec_join_libpaths(&libpaths) != 0) {
+        free(helper);
+        return -1;
+    }
+    uint32_t flags = 0;
+    if (BOX64ENV(dynarec))
+        flags |= WEFT_EXEC_FLAG_DYNAREC;
+    if (BOX64ENV(log) > LOG_NONE)
+        flags |= WEFT_EXEC_FLAG_TRACE;
+    if (weft_signal_helper_host_dispatch_enabled())
+        flags |= WEFT_EXEC_FLAG_HOST_DISPATCH;
+    size_t guest_stack_size = 0;
+    if (my_context && my_context->stacksz >= 64u * 1024u &&
+        my_context->stacksz <= 1024ULL * 1024 * 1024)
+        guest_stack_size = my_context->stacksz;
+    weft_gexec_buf_t buf;
+    if (weft_gexec_build_payload(target, argv0, argv, envp, libpaths, flags,
+                                 guest_stack_size, &buf) != 0) {
+        free(helper);
+        free(libpaths);
+        return -1;
+    }
+    free(libpaths);
+    int cfg_fd = -1;
+    if (weft_gexec_write_config(&buf, &cfg_fd) != 0) {
+        weft_gexec_buf_free(&buf);
+        free(helper);
+        return -1;
+    }
+    weft_gexec_buf_free(&buf);
+    /* Clear CLOEXEC so the helper inherits the config memfd. */
+    fcntl(cfg_fd, F_SETFD, 0);
+    int status_pipe[2] = {-1, -1};
+    if (is_spawn) {
+        if (pipe2(status_pipe, O_CLOEXEC) != 0) {
+            int e = errno;
+            close(cfg_fd);
+            free(helper);
+            errno = e;
+            return -1;
+        }
+        int raised_status = weft_gexec_raise_fd(status_pipe[1], 101);
+        if (raised_status < 0) {
+            int e = errno;
+            close(cfg_fd);
+            close(status_pipe[0]);
+            close(status_pipe[1]);
+            free(helper);
+            errno = e;
+            return -1;
+        }
+        status_pipe[1] = raised_status;
+        fcntl(status_pipe[1], F_SETFD, 0);
+    }
+    char cfg_arg[64], status_arg[64];
+    snprintf(cfg_arg, sizeof(cfg_arg), "--weft-exec-config-fd=%d", cfg_fd);
+    char* newargv[4];
+    int ai = 0;
+    newargv[ai++] = helper;
+    newargv[ai++] = cfg_arg;
+    if (is_spawn) {
+        snprintf(status_arg, sizeof(status_arg), "--weft-exec-status-fd=%d",
+                 status_pipe[1]);
+        newargv[ai++] = status_arg;
+    }
+    newargv[ai] = NULL;
+    char* empty_env[] = {NULL};
+    if (is_spawn) {
+        int pret = posix_spawn(pid_out, helper, actions, attrp, newargv,
+                               empty_env);
+        if (pret != 0) {
+            close(cfg_fd);
+            close(status_pipe[0]);
+            close(status_pipe[1]);
+            free(helper);
+            return pret;
+        }
+        close(cfg_fd);
+        close(status_pipe[1]);
+        weft_exec_proto_status_t st;
+        memset(&st, 0, sizeof(st));
+        size_t got = 0;
+        while (got < sizeof(st)) {
+            ssize_t n = read(status_pipe[0], (char*)&st + got,
+                             sizeof(st) - got);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            got += (size_t)n;
+        }
+        close(status_pipe[0]);
+        if (got != sizeof(st)) {
+            int stt = 0;
+            if (pid_out && *pid_out > 0) {
+                waitpid(*pid_out, &stt, 0);
+                *pid_out = 0;
+            }
+            free(helper);
+            return EIO;
+        }
+        if (st.status < 0) {
+            int stt = 0;
+            if (pid_out && *pid_out > 0) {
+                waitpid(*pid_out, &stt, 0);
+                *pid_out = 0;
+            }
+            free(helper);
+            return st.err ? st.err : ENOEXEC;
+        }
+        free(helper);
+        return 0;
+    }
+    execve(helper, newargv, empty_env);
+    int e = errno;
+    close(cfg_fd);
+    free(helper);
+    errno = e;
+    return -1;
+}
+
+static int weft_gexec_dispatch(x64emu_t* emu, const char* path_in,
+                               char* const argv[], char* const envp_in[],
+                               int search_path,
+                               const posix_spawn_file_actions_t* actions,
+                               const posix_spawnattr_t* attrp,
+                               int is_spawn, pid_t* pid_out)
+{
+    if (is_spawn && !pid_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (is_spawn && pid_out)
+        *pid_out = 0;
+    if (weft_gexec_has_custom_policy()) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    char** envp = weft_gexec_environment(emu, envp_in);
+    char* searched = NULL;
+    const char* path = path_in;
+    if (search_path) {
+        if (weft_gexec_find_in_path(envp, path_in, &searched) != 0)
+            return -1;
+        path = searched;
+    }
+    weft_gexec_res_t res;
+    if (weft_gexec_resolve(emu, path, 0, &res) != 0) {
+        free(searched);
+        return -1;
+    }
+    if (!res.is_guest) {
+        int rc;
+        if (is_spawn) {
+            rc = posix_spawn(pid_out, res.target, actions, attrp, argv,
+                             envp);
+        } else {
+            execve(res.target, argv, envp);
+            rc = -1;
+        }
+        int e = errno;
+        weft_gexec_res_free(&res);
+        free(searched);
+        errno = e;
+        return rc;
+    }
+    char** guest_argv = argv;
+    char** owned_argv = NULL;
+    const char* argv0 = (argv && argv[0]) ? argv[0] : path_in;
+    if (res.nargs > 0) {
+        owned_argv = weft_gexec_script_argv(&res, argv);
+        if (!owned_argv) {
+            int e = errno;
+            weft_gexec_res_free(&res);
+            free(searched);
+            errno = e;
+            return -1;
+        }
+        guest_argv = owned_argv;
+        argv0 = res.target;
+    }
+    int rc = weft_gexec_spawn_guest(emu, res.target, argv0, guest_argv, envp,
+                                    actions, attrp, is_spawn, pid_out);
+    int e = errno;
+    if (owned_argv) {
+        for (uint32_t i = 0; owned_argv[i]; ++i)
+            free(owned_argv[i]);
+        free(owned_argv);
+    }
+    weft_gexec_res_free(&res);
+    free(searched);
+    errno = e;
+    return rc;
 }
 
 EXPORT int32_t my_execv(x64emu_t* emu, const char* path, char* const argv[])
 {
+    if (weft_gexec_is_embedded(emu))
+        return weft_gexec_dispatch(emu, path, argv, NULL, 0, NULL, NULL, 0,
+                                   NULL);
     int ret;
     int n = 0;
     int self = isProcSelf(path, "exe");
@@ -3740,18 +4698,10 @@ EXPORT int32_t my_execv(x64emu_t* emu, const char* path, char* const argv[])
         if (my__environ != my_context->envv) envv = my__environ;
         if (my___environ != my_context->envv) envv = my___environ;
         char* arg0_env = NULL;
-        weft_child_env_t helper_env;
-        memset(&helper_env, 0, sizeof(helper_env));
-        int is_helper = weft_embedded_x64_exec(emu, x64);
         if(self)
             newargv[1] = emu->context->fullpath;
         else {
-            if (is_helper) {
-                char* const* base = envv ? envv : (environ ? environ : NULL);
-                weft_child_env_build(&helper_env, base,
-                                     argv[0] ? argv[0] : path);
-                envv = helper_env.envp;
-            } else if (strcmp(newargv[toadd], skip_first ? argv[skip_first] : path)) {
+            if (strcmp(newargv[toadd], skip_first ? argv[skip_first] : path)) {
                 if (envv)
                     envv = spawn_env_with_arg0(envv, x86 ? "BOX86_ARG0" : "BOX64_ARG0", newargv[toadd], &arg0_env);
                 else
@@ -3766,9 +4716,7 @@ EXPORT int32_t my_execv(x64emu_t* emu, const char* path, char* const argv[])
             ret = execve(newargv[0], (char* const*)newargv, envv);
         else
             ret = execv(newargv[0], (char* const*)newargv);
-        if (helper_env.envp) {
-            weft_child_env_free(&helper_env);
-        } else if (arg0_env) {
+        if (arg0_env) {
             box_free(arg0_env);
             box_free(envv);
         }
@@ -3781,6 +4729,9 @@ EXPORT int32_t my_execv(x64emu_t* emu, const char* path, char* const argv[])
 
 EXPORT int32_t my_execve(x64emu_t* emu, const char* path, char* const argv[], char* const envp[])
 {
+    if (weft_gexec_is_embedded(emu))
+        return weft_gexec_dispatch(emu, path, argv, envp, 0, NULL, NULL, 0,
+                                   NULL);
     if(!isPathValid(path))
         return execve(path, argv, envp);
 
@@ -3825,18 +4776,10 @@ EXPORT int32_t my_execve(x64emu_t* emu, const char* path, char* const argv[], ch
         if(python) newargv[1] = emu->context->pythonpath; // script needs to be launched with bash
         memcpy(newargv+toadd, argv+skip_first, sizeof(char*)*(n+1-skip_first));
         char* arg0_env = NULL;
-        weft_child_env_t helper_env;
-        memset(&helper_env, 0, sizeof(helper_env));
-        int is_helper = weft_embedded_x64_exec(emu, x64);
         char** exec_envp = envp;
         if(self) newargv[toadd] = emu->context->fullpath;
         else {
-            if (is_helper) {
-                char* const* base = envp ? envp : (environ ? environ : NULL);
-                weft_child_env_build(&helper_env, base,
-                                     argv[0] ? argv[0] : path);
-                exec_envp = helper_env.envp;
-            } else if (strcmp(newargv[toadd], path)) {
+            if (strcmp(newargv[toadd], path)) {
                 if (!envp) envp = environ;
                 envp = spawn_env_with_arg0(envp, x86 ? "BOX86_ARG0" : "BOX64_ARG0", newargv[toadd], &arg0_env);
                 exec_envp = envp;
@@ -3845,9 +4788,7 @@ EXPORT int32_t my_execve(x64emu_t* emu, const char* path, char* const argv[], ch
         }
         printf_log(LOG_DEBUG, " => execve(\"%s\", %p [\"%s\", \"%s\", \"%s\"...:%d], %p)\n", newargv[0], newargv, newargv[0], (n+toadd-skip_first)?newargv[1]:"", ((n+toadd-skip_first)>1)?newargv[2]:"",n, exec_envp);
         int ret = execve(newargv[0], (char* const*)newargv, exec_envp);
-        if (helper_env.envp) {
-            weft_child_env_free(&helper_env);
-        } else if (arg0_env) {
+        if (arg0_env) {
             box_free(arg0_env);
             box_free((char**)envp);
         }
@@ -3923,6 +4864,9 @@ EXPORT int32_t my_execve(x64emu_t* emu, const char* path, char* const argv[], ch
 // execvp should use PATH to search for the program first
 EXPORT int32_t my_execvp(x64emu_t* emu, const char* path, char* const argv[])
 {
+    if (weft_gexec_is_embedded(emu))
+        return weft_gexec_dispatch(emu, path, argv, NULL, 1, NULL, NULL, 0,
+                                   NULL);
     {
         int n = 0;
         if (argv) while (argv[n]) ++n;
@@ -3953,7 +4897,7 @@ EXPORT int32_t my_execvp(x64emu_t* emu, const char* path, char* const argv[])
         //else if(script) newargv[2] = fullpath;
         else {
             // TODO check if envp is not environ and add the value on a copy
-            if(!weft_embedded_x64_exec(emu, x64) && strcmp(newargv[toadd], path))
+            if(strcmp(newargv[toadd], path))
                 setenv(x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], 1);
             newargv[toadd] = fullpath;
         }
@@ -3964,14 +4908,7 @@ EXPORT int32_t my_execvp(x64emu_t* emu, const char* path, char* const argv[])
         if(my__environ!=my_context->envv) envv = my__environ;
         if(my___environ!=my_context->envv) envv = my___environ;
         int ret;
-        weft_child_env_t helper_env;
-        memset(&helper_env, 0, sizeof(helper_env));
-        if (weft_embedded_x64_exec(emu, x64)) {
-            char* const* base = envv ? envv : (environ ? environ : NULL);
-            weft_child_env_build(&helper_env, base, argv[0] ? argv[0] : path);
-            ret = execve(newargv[0], (char* const*)newargv, helper_env.envp);
-            weft_child_env_free(&helper_env);
-        } else if(envv)
+        if(envv)
             ret = execvpe(newargv[0], newargv, envv);
         else
             ret = execvp(newargv[0], newargv);
@@ -3994,6 +4931,9 @@ EXPORT int32_t my_execvp(x64emu_t* emu, const char* path, char* const argv[])
 // execvp should use PATH to search for the program first
 EXPORT int32_t my_execvpe(x64emu_t* emu, const char* path, char* argv[], char* const envp[])
 {
+    if (weft_gexec_is_embedded(emu))
+        return weft_gexec_dispatch(emu, path, argv, envp, 1, NULL, NULL, 0,
+                                   NULL);
     {
         int n = 0;
         if (argv) while (argv[n]) ++n;
@@ -4131,35 +5071,19 @@ EXPORT int32_t my_execvpe(x64emu_t* emu, const char* path, char* argv[], char* c
         for (int j=0; j<i; ++j)
             newargv[j+toadd] = argv[j];
         char* arg0_env = NULL;
-        weft_child_env_t helper_env;
-        memset(&helper_env, 0, sizeof(helper_env));
-        int is_helper = weft_embedded_x64_exec(emu, x64);
-        char** exec_envp = envp;
         if(self) newargv[1] = emu->context->fullpath;
         //else if(script) newargv[2] = fullpath;
         else {
-            if (is_helper) {
-                char* const* base = envp ? envp : (environ ? environ : NULL);
-                weft_child_env_build(&helper_env, base,
-                                     argv[0] ? argv[0] : path);
-                exec_envp = helper_env.envp;
-            } else if (strcmp(newargv[toadd], path)) {
+            if (strcmp(newargv[toadd], path)) {
                 if (!envp) envp = environ;
                 envp = spawn_env_with_arg0(envp, x86 ? "BOX86_ARG0" : "BOX64_ARG0", newargv[toadd], &arg0_env);
-                exec_envp = envp;
             }
             newargv[toadd] = fullpath;
         }
 
         printf_log(LOG_DEBUG, " => execvpe(\"%s\", %p [\"%s\", \"%s\"...:%d])\n", newargv[0], newargv, newargv[1], i?newargv[2]:"", i);
-        int ret;
-        if (helper_env.envp)
-            ret = execve(newargv[0], newargv, exec_envp);
-        else
-            ret = execvpe(newargv[0], newargv, envp);
-        if (helper_env.envp) {
-            weft_child_env_free(&helper_env);
-        } else if (arg0_env) {
+        int ret = execvpe(newargv[0], newargv, envp);
+        if (arg0_env) {
             box_free(arg0_env);
             box_free((char**)envp);
         }
@@ -4224,6 +5148,13 @@ EXPORT int32_t my_execlp(x64emu_t* emu, const char* path)
 EXPORT int32_t my_posix_spawn(x64emu_t* emu, pid_t* pid, const char* fullpath,
     const posix_spawn_file_actions_t *actions, const posix_spawnattr_t* attrp,  char* const argv[], char* const envp[])
 {
+    if (weft_gexec_is_embedded(emu)) {
+        int rc = weft_gexec_dispatch(emu, fullpath, argv, envp, 0, actions,
+                                     attrp, 1, pid);
+        if (rc < 0)
+            return errno ? errno : EINVAL;
+        return rc;
+    }
     int self = isProcSelf(fullpath, "exe");
     int x64 = FileIsX64ELF(fullpath);
     int x86 = my_context->box86path?FileIsX86ELF(fullpath):0;
@@ -4247,28 +5178,15 @@ EXPORT int32_t my_posix_spawn(x64emu_t* emu, pid_t* pid, const char* fullpath,
         memcpy(newargv+toadd, argv, (n+1)*sizeof(char*));
         char** spawn_envp = (char**)envp;
         char* arg0_env = NULL;
-        weft_child_env_t helper_env;
-        memset(&helper_env, 0, sizeof(helper_env));
-        int is_helper = weft_embedded_x64_exec(emu, x64);
         if(self) newargv[toadd] = emu->context->fullpath;
         else {
-            if (is_helper) {
-                char* const* base = envp ? envp : (environ ? environ : NULL);
-                weft_child_env_build(&helper_env, base,
-                                     argv[0] ? argv[0] : fullpath);
-                spawn_envp = helper_env.envp;
-                newargv[toadd] = fullpath;
-            } else {
-                if(strcmp(newargv[toadd], fullpath))
-                    spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
-                newargv[toadd] = fullpath;
-            }
+            if(strcmp(newargv[toadd], fullpath))
+                spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
+            newargv[toadd] = fullpath;
         }
         printf_log(/*LOG_DEBUG*/LOG_INFO, " => posix_spawn(%p, \"%s\", %p, %p, %p [\"%s\", \"%s\", \"%s\"...:%d], %p)\n", pid, newargv[0], actions, attrp, newargv, newargv[0], newargv[1], newargv[2]?newargv[2]:"", n, envp);
         ret = posix_spawn(pid, newargv[0], actions, attrp, (char* const*)newargv, spawn_envp);
-        if (helper_env.envp) {
-            weft_child_env_free(&helper_env);
-        } else if (spawn_envp != envp) {
+        if (spawn_envp != envp) {
             box_free(arg0_env);
             box_free(spawn_envp);
         }
@@ -4283,6 +5201,13 @@ EXPORT int32_t my_posix_spawn(x64emu_t* emu, pid_t* pid, const char* fullpath,
 EXPORT int32_t my_posix_spawnp(x64emu_t* emu, pid_t* pid, const char* path,
     const posix_spawn_file_actions_t *actions, const posix_spawnattr_t* attrp,  char* const argv[], char* const envp[])
 {
+    if (weft_gexec_is_embedded(emu)) {
+        int rc = weft_gexec_dispatch(emu, path, argv, envp, 1, actions, attrp,
+                                     1, pid);
+        if (rc < 0)
+            return errno ? errno : EINVAL;
+        return rc;
+    }
     // need to use BOX64_PATH / PATH here...
     char* fullpath = ResolveFileSoft(path, &my_context->box64_path);
     // use fullpath...
@@ -4309,28 +5234,15 @@ EXPORT int32_t my_posix_spawnp(x64emu_t* emu, pid_t* pid, const char* path,
         memcpy(newargv+toadd, argv, (n+1)*sizeof(char*));
         char** spawn_envp = (char**)envp;
         char* arg0_env = NULL;
-        weft_child_env_t helper_env;
-        memset(&helper_env, 0, sizeof(helper_env));
-        int is_helper = weft_embedded_x64_exec(emu, x64);
         if(self) newargv[toadd] = emu->context->fullpath;
         else {
-            if (is_helper) {
-                char* const* base = envp ? envp : (environ ? environ : NULL);
-                weft_child_env_build(&helper_env, base,
-                                     argv[0] ? argv[0] : fullpath);
-                spawn_envp = helper_env.envp;
-                newargv[toadd] = fullpath;
-            } else {
-                if(strcmp(newargv[toadd], fullpath))
-                    spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
-                newargv[toadd] = fullpath;
-            }
+            if(strcmp(newargv[toadd], fullpath))
+                spawn_envp = spawn_env_with_arg0(envp, x86?"BOX86_ARG0":"BOX64_ARG0", newargv[toadd], &arg0_env);
+            newargv[toadd] = fullpath;
         }
         printf_log(/*LOG_DEBUG*/LOG_INFO, " => posix_spawn(%p, \"%s\", %p, %p, %p [\"%s\", \"%s\", \"%s\"...:%d], %p)\n", pid, newargv[0], actions, attrp, newargv, newargv[0], newargv[1], newargv[2]?newargv[2]:"", n, envp);
         ret = posix_spawn(pid, newargv[0], actions, attrp, (char* const*)newargv, spawn_envp);
-        if (helper_env.envp) {
-            weft_child_env_free(&helper_env);
-        } else if (spawn_envp != envp) {
+        if (spawn_envp != envp) {
             box_free(arg0_env);
             box_free(spawn_envp);
         }
@@ -4557,6 +5469,8 @@ EXPORT void* my____brk_addr = NULL;
 
 void EXPORT my_longjmp(x64emu_t* emu, /*struct __jmp_buf_tag __env[1]*/void *p, int32_t __val)
 {
+    extern void weft_pthread_once_abort_thread(void);
+    weft_pthread_once_abort_thread();
     jump_buff_x64_t *jpbuff = &((__jmp_buf_tag_t*)p)->__jmpbuf;
     //restore  regs
     R_RBX = jpbuff->save_rbx;

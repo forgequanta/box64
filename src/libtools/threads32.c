@@ -603,34 +603,11 @@ static void* findkey_destructorFct(void* fct)
 #undef SUPER
 
 
+extern int weft_pthread_once_common(x64emu_t* emu, int* once, void* cb, int is32);
+
 int EXPORT my32_pthread_once(x64emu_t* emu, int* once, void* cb)
 {
-    if(__atomic_load_n(once, __ATOMIC_ACQUIRE)==1)    // quick test first
-        return 0;
-    int expected = 0;
-    if(__atomic_compare_exchange_n(once, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        // make some room and align R_RSP before doing the call (maybe it would be simpler to just use Callback functions)
-        Push_32(emu, R_EBP); // push rbp
-        R_EBP = R_ESP;       // mov rbp, rsp
-        R_ESP -= 0x200;
-        R_ESP &= ~63LL;
-        DynaCall(emu, (uintptr_t)cb, 0);
-        R_ESP = R_EBP;          // mov rsp, rbp
-        R_EBP = Pop32(emu);     // pop rbp
-        __atomic_store_n(once, 1, __ATOMIC_RELEASE);
-        syscall(SYS_futex, once, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-    } else {
-        // nope, function is running, wait until it's done
-        // Never mark the once-control complete early: callers can observe
-        // the done state before the callback's side effects are visible.
-        while(__atomic_load_n(once, __ATOMIC_ACQUIRE)!=1) {
-            if(__atomic_load_n(once, __ATOMIC_ACQUIRE)==2)
-                syscall(SYS_futex, once, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
-            else
-                sched_yield();
-        }
-    }
-    return 0;
+    return weft_pthread_once_common(emu, once, cb, 1);
 }
 EXPORT int my32___pthread_once(x64emu_t* emu, void* once, void* cb) __attribute__((alias("my32_pthread_once")));
 

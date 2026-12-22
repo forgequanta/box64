@@ -100,6 +100,20 @@ const char* box64_wine_guest_name = NULL;
  * configured box64env/library paths, so core initialize must not re-read
  * host BOX64_* environment variables or rc files. */
 int box64_weft_embedded_exec = 0;
+const char* box64_weft_exec_argv0 = NULL;
+char* const* box64_weft_exec_envp = NULL;
+const void* box64_weft_exec_auxv = NULL;
+size_t box64_weft_exec_stack_size = 0;
+extern void weft_setup_library_paths_core(box64context_t* ctx,
+                                          const char* explicit_paths);
+extern int weft_box64_get_exit_policy(void);
+
+static char** weft_process_env(char** fallback)
+{
+    if (box64_weft_exec_envp)
+        return (char**)box64_weft_exec_envp;
+    return environ ? environ : fallback;
+}
 
 #ifdef HAVE_TRACE
 rbtree_t* trace_tree = NULL;
@@ -333,7 +347,10 @@ int GatherEnv(char*** dest, char** env, char* prog)
     int _prog = 0;
     while(*p) {
         if(strncmp(*p, "_=", 2)==0) {
-            _prog = 1;
+            if (box64_weft_embedded_exec)
+                (*dest)[idx++] = box_strdup(*p);
+            else
+                _prog = 1;
         } else {
             (*dest)[idx++] = box_strdup(*p);
         }
@@ -814,15 +831,34 @@ static void add_argv(const char* what) {
 void pressure_vessel(int argc, const char** argv, int nextarg, const char* prog);
 #endif
 extern char** environ;
+extern void weft_fini_env_files(void);
+
+static void weft_initialize_failed_cleanup(void)
+{
+    /* env mapping tables live in box64 custommem blocks, so release them
+     * before FreeBox64Context() runs fini_custommem_helper(). */
+    weft_fini_env_files();
+#ifndef STATICBUILD
+    guest_alloc_fini();
+#endif
+    FreeBox64Context(&my_context);
+}
 
 int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elfheader_t** elfheader, int exec)
 {
 #ifndef STATICBUILD
     init_guestalloc();
 #endif
-    init_auxval(argc, argv, environ?environ:env);
+    if (box64_weft_exec_auxv)
+        init_auxval_explicit(box64_weft_exec_auxv);
+    else if (box64_weft_exec_envp)
+        /* Embedded exec with a synthetic heap envp has no kernel auxv
+         * adjacent to it; never read past the envp NUL. */
+        init_auxval_explicit(NULL);
+    else
+        init_auxval(argc, argv, environ ? environ : env);
     // analogue to QEMU_VERSION in qemu-user-mode emulation
-    if(getenv("BOX64_VERSION")) {
+    if(getenv("BOX64_VERSION") && !box64_weft_embedded_exec) {
         PrintBox64Version(0);
         exit(0);
     }
@@ -862,8 +898,9 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
 
     const char* prog = argv[1];
     int nextarg = 1;
-    // check if some options are passed
-    while(prog && prog[0]=='-') {
+    // check if some options are passed (embedded exec target is always argv[1],
+    // even if the path begins with '-')
+    while(!box64_weft_embedded_exec && prog && prog[0]=='-') {
         if(!strcmp(prog, "-v") || !strcmp(prog, "--version")) {
             PrintBox64Version(0);
             exit(0);
@@ -909,7 +946,12 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
 
     if (!BOX64ENV(nobanner)) PrintBox64Version(1);
 
-    InitializeSystemInfo();
+    if (box64_weft_embedded_exec) {
+        extern void weft_initialize_system_info(void);
+        weft_initialize_system_info();
+    } else {
+        InitializeSystemInfo();
+    }
     displayMiscInfo();
 
     if (!box64_weft_embedded_exec)
@@ -1029,7 +1071,10 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     #endif
     my_context = NewBox64Context(argc - nextarg);
 
-    addLibPaths(my_context);
+    if (box64_weft_embedded_exec)
+        weft_setup_library_paths_core(my_context, BOX64ENV(ld_library_path));
+    else
+        addLibPaths(my_context);
     if(box64_wine) {
         // check if it's proton, with it's custom gstreamer build, to disable gtk3 loading
         char* tmp_ = ResolveFile(prog_, &my_context->box64_path);
@@ -1062,8 +1107,10 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
         AddPath("libwayland-client.so.0", &my_context->box64_emulated_libs, 0);
 
     my_context->box64path = ResolveFile(argv[0], &my_context->box64_path);
+    if (box64_weft_embedded_exec && !my_context->box64path)
+        my_context->box64path = box_strdup(argv[0]);
     // prepare all other env. var
-    my_context->envc = CountEnv(environ?environ:env);
+    my_context->envc = CountEnv(weft_process_env(env));
     printf_log(LOG_INFO, "Counted %d Env var\n", my_context->envc);
     // allocate extra space for new environment variables such as BOX64_PATH
     my_context->envv = (char**)box_calloc(my_context->envc+1, sizeof(char*));
@@ -1091,7 +1138,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     else
         my_context->argv[0] = ResolveFileSoft(prog, &my_context->box64_path);
     //
-    GatherEnv(&my_context->envv, environ?environ:env, my_context->argv[0]);
+    GatherEnv(&my_context->envv, weft_process_env(env), my_context->argv[0]);
     if (BOX64ENV(dump) || BOX64ENV(log)<=LOG_DEBUG) {
         for (int i=0; i<my_context->envc; ++i)
             printf_dump(LOG_DEBUG, " Env[%02d]: %s\n", i, my_context->envv[i]);
@@ -1127,14 +1174,17 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     int setup_bash_rcfile = 0;
     if (!strcmp(box64_guest_name, "bash") || !strcmp(box64_guest_name, "box64-bash")) {
         printf_log(LOG_INFO, "Bash detected, disabling banner\n");
-        if (!BOX64ENV(nobanner)) {
-            setenv("BOX86_NOBANNER", "1", 0);
-            setenv("BOX64_NOBANNER", "1", 0);
+        if (!box64_weft_embedded_exec) {
+            if (!BOX64ENV(nobanner)) {
+                setenv("BOX86_NOBANNER", "1", 0);
+                setenv("BOX64_NOBANNER", "1", 0);
+            }
         }
         if (!bashpath) {
             bashpath = (char*)prog;
             SET_BOX64ENV(bash, (char*)prog);
-            setenv("BOX64_BASH", prog, 1);
+            if (!box64_weft_embedded_exec)
+                setenv("BOX64_BASH", prog, 1);
         }
         setup_bash_rcfile = 1;
     }
@@ -1167,7 +1217,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
             printf_log_prefix(0, LOG_INFO, "\n");
         }
     }
-    if(getenv("LD_PRELOAD")) {
+    if(getenv("LD_PRELOAD") && !box64_weft_embedded_exec) {
         char* p = getenv("LD_PRELOAD");
         if(strstr(p, "libtcmalloc_minimal.so.0"))
             box64_tcmalloc_minimal = 1;
@@ -1270,20 +1320,26 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     if(!my_context->argv[0] || !FileExist(my_context->argv[0], IS_FILE)) {
         printf_log(LOG_NONE, "Error: File is not found. (%s)\n", my_context->argv[0]);
         free_contextargv();
-        FreeBox64Context(&my_context);
+        weft_initialize_failed_cleanup();
         FreeCollection(&ld_preload);
         return -1;
     }
     if(!FileExist(my_context->argv[0], IS_FILE|IS_EXECUTABLE)) {
         printf_log(LOG_NONE, "Error: %s is not an executable file.\n", my_context->argv[0]);
         free_contextargv();
-        FreeBox64Context(&my_context);
+        weft_initialize_failed_cleanup();
         FreeCollection(&ld_preload);
         return -1;
     }
     if(!(my_context->fullpath = box_realpath(my_context->argv[0], NULL)))
         my_context->fullpath = box_strdup(my_context->argv[0]);
-    if (getenv("BOX64_ARG0")) {
+    if (box64_weft_embedded_exec) {
+        if (box64_weft_exec_argv0) {
+            box_free(my_context->argv[0]);
+            my_context->argv[0] = box_strdup(box64_weft_exec_argv0);
+        }
+    } else if (getenv("BOX64_ARG0")) {
+        box_free(my_context->argv[0]);
         my_context->argv[0] = box_strdup(getenv("BOX64_ARG0"));
         unsetenv("BOX64_ARG0");
     }
@@ -1291,7 +1347,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     if(!f) {
         printf_log(LOG_NONE, "Error: Cannot open %s\n", my_context->fullpath);
         free_contextargv();
-        FreeBox64Context(&my_context);
+        weft_initialize_failed_cleanup();
         FreeCollection(&ld_preload);
         return -1;
     }
@@ -1330,7 +1386,8 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
         init_pthread_helper_32();
     }
     #endif
-    LoadLDPath(my_context);
+    if (!box64_weft_embedded_exec)
+        LoadLDPath(my_context);
     my_context->video_mem = mmap((void*)0xb0000, 0x10000, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     if(my_context->video_mem != (void*)0xb0000) {
         my_context->video_mem = NULL;
@@ -1379,7 +1436,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
             ret = execvp(newargv[0], (char * const*)newargv);
         }
         free_contextargv();
-        FreeBox64Context(&my_context);
+        weft_initialize_failed_cleanup();
         return ret;
     }
     AddElfHeader(my_context, elf_header);
@@ -1389,7 +1446,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
         printf_log(LOG_NONE, "Error: Reading elf header of %s\n", my_context->fullpath);
         FreeElfHeader(&elf_header);
         free_contextargv();
-        FreeBox64Context(&my_context);
+        weft_initialize_failed_cleanup();
         FreeCollection(&ld_preload);
         return -1;
     }
@@ -1398,7 +1455,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
         printf_log(LOG_NONE, "Error: Loading elf %s\n", my_context->fullpath);
         FreeElfHeader(&elf_header);
         free_contextargv();
-        FreeBox64Context(&my_context);
+        weft_initialize_failed_cleanup();
         FreeCollection(&ld_preload);
         return -1;
     }
@@ -1414,7 +1471,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
             mprotect((void*)page, box64_pagesize, prot);
         }
     }
-    if(ElfCheckIfUseTCMallocMinimal(elf_header)) {
+    if(!box64_weft_embedded_exec && ElfCheckIfUseTCMallocMinimal(elf_header)) {
         if(!box64_tcmalloc_minimal) {
             // need to reload with tcmalloc_minimal as a LD_PRELOAD!
             printf_log(LOG_INFO, "tcmalloc_minimal.so.4 used. Reloading box64 with the lib preladed\n");
@@ -1482,15 +1539,17 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
             ApplyEnvFileEntry(p);
         }
         // and now all change the argv (so libs libs mesa find the correct program names)
-        char* endp = (char*)argv[argc-1];
-        while(*endp)
-            ++endp;    // find last argv[] address
-        uintptr_t diff = prog - argv[0]; // this is the difference we need to compensate
-        for(p=(char*)prog; p<=endp; ++p)
-            *(p - diff) = *p;  // copy all element at argv[nextarg] to argv[0]
-        memset(endp - diff, 0, diff); // fill reminder with NULL
-        for(int i=nextarg; i<argc; ++i)
-            argv[i] -= diff;    // adjust strings
+        if (!box64_weft_embedded_exec) {
+            char* endp = (char*)argv[argc-1];
+            while(*endp)
+                ++endp;    // find last argv[] address
+            uintptr_t diff = prog - argv[0]; // this is the difference we need to compensate
+            for(p=(char*)prog; p<=endp; ++p)
+                *(p - diff) = *p;  // copy all element at argv[nextarg] to argv[0]
+            memset(endp - diff, 0, diff); // fill reminder with NULL
+            for(int i=nextarg; i<argc; ++i)
+                argv[i] -= diff;    // adjust strings
+        }
         my_context->orig_argc = argc;
         my_context->orig_argv = (char**)argv;
     }
@@ -1504,7 +1563,7 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     if(CalcStackSize(my_context)) {
         printf_log(LOG_NONE, "Error: Allocating stack\n");
         free_contextargv();
-        FreeBox64Context(&my_context);
+        weft_initialize_failed_cleanup();
         FreeCollection(&ld_preload);
         return -1;
     }
@@ -1568,16 +1627,24 @@ int initialize(int argc, const char **argv, char** env, x64emu_t** emulator, elf
     FreeCollection(&ld_preload);
     // Call librarian to load all dependant elf
     if(LoadNeededLibs(elf_header, my_context->maplib, 0, 0, 0, my_context, emu)) {
+        int saved_errno = errno ? errno : ENOEXEC;
         printf_log(LOG_NONE, "Error: Loading needed libs in elf %s\n", my_context->argv[0]);
-        FreeBox64Context(&my_context);
+        /* thread_set_emu(NULL) destroys the bound TLS thread and frees emu. */
+        thread_set_emu(NULL);
+        weft_initialize_failed_cleanup();
+        errno = saved_errno;
         return -1;
     }
     // reloc...
     if(box64_hasinterp) {
         printf_log(LOG_DEBUG, "And now export symbols / relocation for %s...\n", ElfName(elf_header));
         if(RelocateElf(my_context->maplib, NULL, 0, 0, elf_header)) {
+            int saved_errno = errno ? errno : ENOEXEC;
             printf_log(LOG_NONE, "Error: Relocating symbols in elf %s\n", my_context->argv[0]);
-            FreeBox64Context(&my_context);
+            /* thread_set_emu(NULL) destroys the bound TLS thread and frees emu. */
+            thread_set_emu(NULL);
+            weft_initialize_failed_cleanup();
+            errno = saved_errno;
             return -1;
         }
         // and handle PLT
@@ -1602,7 +1669,13 @@ int emulate(x64emu_t* emu, elfheader_t* elf_header)
     // get entrypoint
     my_context->ep = GetEntryPoint(my_context->maplib, elf_header);
 
-    atexit(endBox64);
+    {
+        extern int weft_box64_get_exit_policy(void);
+        /* WEFT_EXIT_LINUX == 0 (see include/weft_types.h). */
+        if (!(box64_weft_embedded_exec &&
+              weft_box64_get_exit_policy() == 0))
+            atexit(endBox64);
+    }
     loadProtectionFromMap();
 
     // emulate!
@@ -1627,7 +1700,13 @@ int emulate(x64emu_t* emu, elfheader_t* elf_header)
     // Get EAX
     int ret = GetEAX(emu);
     printf_log(LOG_DEBUG, "Emulation finished, EAX=%d\n", ret);
-    endBox64();
+    if (box64_weft_embedded_exec && weft_box64_get_exit_policy() == 0) {
+        /* Guest main returned to the embedded entry point: run guest atexit
+         * handlers once without endBox64()/host global teardown. */
+        CallAllCleanup(emu);
+    } else {
+        endBox64();
+    }
 #ifdef HAVE_TRACE
     if(trace_func)  {
         box_free(trace_func);

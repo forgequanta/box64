@@ -155,6 +155,7 @@ typedef struct box64context_s {
     void*               weft_symbol_resolver_user;
     void*               weft_library_policy;        // embedded library policy hook (task 5.3)
     void*               weft_library_policy_user;
+    int                 weft_library_policy_is_default;
 
     kh_threadstack_t    *stacksizes;    // stack sizes attributes for thread (temporary)
     bridge_t            *system;        // other bridges

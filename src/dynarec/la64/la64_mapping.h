@@ -167,6 +167,67 @@ r31     s8     xEmu         Saved register                  The Emu struct      
 #define Emu     $r31
 #define SavedSP $r22
 
+// Store all guest GPRs into emu->regs (offsets match x64emu_t.regs[16]).
+.macro LA64_STORE_GPRS_TO_EMU
+    st.d   RAX, Emu, (8 * 0)
+    st.d   RCX, Emu, (8 * 1)
+    st.d   RDX, Emu, (8 * 2)
+    st.d   RBX, Emu, (8 * 3)
+    st.d   RSP, Emu, (8 * 4)
+    st.d   RBP, Emu, (8 * 5)
+    st.d   RSI, Emu, (8 * 6)
+    st.d   RDI, Emu, (8 * 7)
+    st.d   R8,  Emu, (8 * 8)
+    st.d   R9,  Emu, (8 * 9)
+    st.d   R10, Emu, (8 * 10)
+    st.d   R11, Emu, (8 * 11)
+    st.d   R12, Emu, (8 * 12)
+    st.d   R13, Emu, (8 * 13)
+    st.d   R14, Emu, (8 * 14)
+    st.d   R15, Emu, (8 * 15)
+.endm
+
+// Merge LBT-maintained flag bits into Flags and store guest EFLAGS.
+.macro LA64_MERGE_AND_STORE_EFLAGS
+    la.global $r19, cpuext
+    ldptr.d   $r19, $r19, 0
+    andi      $r19, $r19, 1
+    beqz      $r19, 1f
+    ori       $r19, $r0, 0b100011010101
+    andn      $r20, Flags, $r19
+    x86mfflag $r19, 0b111111
+    or        $r20, $r20, $r19
+    st.d      $r20, Emu, (8 * 16)
+    b         2f
+1:
+    st.d      Flags, Emu, (8 * 16)
+2:
+.endm
+
+// Spill full guest state for a signal-safe boundary: critical control
+// registers/first (so even a signal in the middle of the sequence can
+// recover the rest from the host ucontext), then the remaining GPRs.
+.macro LA64_SPILL_GUEST_STATE
+    st.d   RSP, Emu, (8 * 4)
+    st.d   RIP, Emu, (8 * 17)
+    LA64_MERGE_AND_STORE_EFLAGS
+    st.d   RAX, Emu, (8 * 0)
+    st.d   RCX, Emu, (8 * 1)
+    st.d   RDX, Emu, (8 * 2)
+    st.d   RBX, Emu, (8 * 3)
+    st.d   RBP, Emu, (8 * 5)
+    st.d   RSI, Emu, (8 * 6)
+    st.d   RDI, Emu, (8 * 7)
+    st.d   R8,  Emu, (8 * 8)
+    st.d   R9,  Emu, (8 * 9)
+    st.d   R10, Emu, (8 * 10)
+    st.d   R11, Emu, (8 * 11)
+    st.d   R12, Emu, (8 * 12)
+    st.d   R13, Emu, (8 * 13)
+    st.d   R14, Emu, (8 * 14)
+    st.d   R15, Emu, (8 * 15)
+.endm
+
 #ifdef LA64_ABI_1
 
 .macro ret

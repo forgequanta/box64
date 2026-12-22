@@ -28,6 +28,12 @@
 #include "dynarec_la64_helper.h"
 
 static_assert(offsetof(x64emu_t, mxcsr) == EMU_MXCSR, "EMU_MXCSR out of sync with x64emu_t");
+static_assert(offsetof(x64emu_t, regs) == 0,
+              "la64 spill offset for regs out of sync with x64emu_t");
+static_assert(offsetof(x64emu_t, eflags) == 8 * 16,
+              "la64 spill offset for eflags out of sync with x64emu_t");
+static_assert(offsetof(x64emu_t, ip) == 8 * 17,
+              "la64 spill offset for ip out of sync with x64emu_t");
 
 /* setup r2 to address pointed by ED, also fixaddress is an optionnal delta in the range [-absmax, +absmax], with delta&mask==0 to be added to ed for LDR/STR */
 uintptr_t geted(dynarec_la64_t* dyn, uintptr_t addr, int ninst, uint8_t nextop, uint8_t* ed, uint8_t hint, uint8_t scratch, int64_t* fixaddress, rex_t rex, int* l, int i12, int delta)
@@ -615,24 +621,33 @@ void call_c(dynarec_la64_t* dyn, int ninst, la64_consts_t fnc, int reg, int ret,
     if (saveflags) {
         RESTORE_EFLAGS(reg);
         ST_D(xFlags, xEmu, offsetof(x64emu_t, eflags));
+    } else {
+        RESTORE_EFLAGS(x2);
+        ST_D(xFlags, xEmu, offsetof(x64emu_t, eflags));
     }
     fpu_pushcache(dyn, ninst, reg, 0);
     if (ret != -2) {
         ADDI_D(xSP, xSP, -16); // LA64 stack needs to be 16byte aligned
         ST_D(savereg, xSP, 0);
-        STORE_REG(RDI);
-        STORE_REG(RSI);
-        STORE_REG(RDX);
-        STORE_REG(RCX);
-        STORE_REG(R8);
-        STORE_REG(R9);
-        STORE_REG(RAX);
-        STORE_REG(RBX);
-        STORE_REG(RSP);
-        STORE_REG(RBP);
-        ST_D(xRIP, xEmu, offsetof(x64emu_t, ip));
-        dyn->insts[ninst].call_window = dyn->native_size - dyn->insts[ninst].address;
     }
+    STORE_REG(RDI);
+    STORE_REG(RSI);
+    STORE_REG(RDX);
+    STORE_REG(RCX);
+    STORE_REG(R8);
+    STORE_REG(R9);
+    STORE_REG(RAX);
+    STORE_REG(RBX);
+    STORE_REG(RSP);
+    STORE_REG(RBP);
+    STORE_REG(R10);
+    STORE_REG(R11);
+    STORE_REG(R12);
+    STORE_REG(R13);
+    STORE_REG(R14);
+    STORE_REG(R15);
+    ST_D(xRIP, xEmu, offsetof(x64emu_t, ip));
+    dyn->insts[ninst].call_window = dyn->native_size - dyn->insts[ninst].address;
     TABLE64C(reg, fnc);
     if (arg1) MV(A1, arg1);
     if (arg2) MV(A2, arg2);
@@ -686,9 +701,24 @@ void call_n(dynarec_la64_t* dyn, int ninst, void* fnc, int w, int nofpu, uintptr
     UP32_READALL();
     CHECK_DFNONE(1);
     if (!nofpu) fpu_pushcache(dyn, ninst, x3, 1);
-    ST_D(xRSP, xEmu, offsetof(x64emu_t, regs[_SP]));
-    ST_D(xRBP, xEmu, offsetof(x64emu_t, regs[_BP]));
-    ST_D(xRBX, xEmu, offsetof(x64emu_t, regs[_BX]));
+    STORE_REG(RAX);
+    STORE_REG(RCX);
+    STORE_REG(RDX);
+    STORE_REG(RBX);
+    STORE_REG(RSP);
+    STORE_REG(RBP);
+    STORE_REG(RSI);
+    STORE_REG(RDI);
+    STORE_REG(R8);
+    STORE_REG(R9);
+    STORE_REG(R10);
+    STORE_REG(R11);
+    STORE_REG(R12);
+    STORE_REG(R13);
+    STORE_REG(R14);
+    STORE_REG(R15);
+    RESTORE_EFLAGS(x2);
+    ST_D(xFlags, xEmu, offsetof(x64emu_t, eflags));
     // publish RIP for signals in native code.
     MOV64x(x3, retaddr);
     ST_D(x3, xEmu, offsetof(x64emu_t, ip));

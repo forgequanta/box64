@@ -109,6 +109,7 @@ void fini_signal_helper(void);
  * signal-safety boundaries. */
 void weft_signal_helper_configure(int embedded, int host_dispatch);
 int weft_signal_helper_is_embedded(void);
+int weft_signal_helper_host_dispatch_enabled(void);
 int weft_signal_handle_guest_signal(int native_sig, siginfo_t* info, void* ucntx);
 void weft_signal_chain_host(int native_sig, siginfo_t* info, void* ucntx);
 void weft_signal_log_diag(int32_t sig, x64emu_t* emu, siginfo_t* info,

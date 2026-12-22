@@ -379,6 +379,23 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
     // get that actual ESP first!
     if(!emu)
         emu = thread_get_emu();
+#if defined(DYNAREC) && (defined(LA64) || defined(__loongarch64))
+    if (emu && ucntx) {
+        ucontext_t* up = (ucontext_t*)ucntx;
+        uintptr_t spc = (uintptr_t)CONTEXT_PC(up);
+        extern char la64_next_spill_start[];
+        extern char la64_next_spill_end[];
+        extern char la64_next_invalid_spill_start[];
+        extern char la64_next_invalid_spill_end[];
+        if ((spc >= (uintptr_t)la64_next_spill_start &&
+             spc < (uintptr_t)la64_next_spill_end) ||
+            (spc >= (uintptr_t)la64_next_invalid_spill_start &&
+             spc < (uintptr_t)la64_next_invalid_spill_end)) {
+            copyUCTXreg2Emu(emu, up, NULL,
+                           (uintptr_t)CONTEXT_REG(up, xRIP));
+        }
+    }
+#endif
     uintptr_t frame = R_RSP;
 #if defined(DYNAREC)
     dynablock_t* db = (dynablock_t*)cur_db;//FindDynablockFromNativeAddress(pc);
@@ -1168,6 +1185,11 @@ void weft_signal_helper_configure(int embedded, int host_dispatch)
 int weft_signal_helper_is_embedded(void)
 {
     return weft_embed_active;
+}
+
+int weft_signal_helper_host_dispatch_enabled(void)
+{
+    return weft_embed_host_dispatch;
 }
 
 /* Shared synthetic host-ucontext builder for EmitSignal and chain_host.

@@ -3081,6 +3081,8 @@ typedef struct __attribute__((packed, aligned(4))) __jmp_buf_tag_s {
 
 void EXPORT my32_longjmp(x64emu_t* emu, /*struct __jmp_buf_tag __env[1]*/void *p, int32_t __val)
 {
+    extern void weft_pthread_once_abort_thread(void);
+    weft_pthread_once_abort_thread();
     jump_buff_i386_t *jpbuff = &((__jmp_buf_tag_t*)p)->__jmpbuf;
     //restore  regs
     R_EBX = jpbuff->save_ebx;

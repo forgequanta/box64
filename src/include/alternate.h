@@ -12,6 +12,7 @@ void* getAlternate(void* addr);
 void addAlternate(void* addr, void* alt);
 void addCheckAlternate(void* addr, void* alt);
 void cleanAlternate(void);
+void alternate_reset_after_fork(void);
 #ifdef HAVE_ALTJUMP
 uintptr_t getAlternateJump(void* addr, int is32bits);
 // will return MAP_FAIL (void*)-1LL if there no alternate at addr

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 
 #include <pthread.h>
@@ -514,15 +515,19 @@ static int AddNeededLibInternal(lib_t* maplib, int local, int bindnow, int deepb
         return 0;
     box64_mapclean = 0;
     int ret = 0;
+    int first_errno = 0;
     // Add libs and symbol
     for(int i=0; i<needed->size; ++i) {
         if(AddNeededLib_add(&maplib, local, needed, i, verneeded, box64, emu)) {
             printf_log(strchr(needed->names[i],'/')?LOG_DEBUG:LOG_INFO, "Error loading needed lib %s\n", needed->names[i]);
+            if (!first_errno)
+                first_errno = errno ? errno : ENOEXEC;
             ret = 1;
         }
     }
     // error while loadind lib, unload...
     if(ret) {
+        errno = first_errno;
         return ret;
     }
 
@@ -531,10 +536,14 @@ static int AddNeededLibInternal(lib_t* maplib, int local, int bindnow, int deepb
     for (int i=0; i<n; ++i)
         if(AddNeededLib_init(maplib, local, bindnow, deepbind, needed->libs[n-i-1], verneeded, box64, emu)) {
             printf_log(LOG_INFO, "Error initializing needed lib %s\n", needed->names[i]);
+            if (!first_errno)
+                first_errno = errno ? errno : ENOEXEC;
             ret = 1;
         }
     // all done
     if(BOX64ENV(allow_missing_libs)) return 0;
+    if (ret)
+        errno = first_errno;
     return ret;
 }
 
@@ -543,7 +552,9 @@ int AddNeededLib(lib_t* maplib, int local, int bindnow, int deepbind, needed_lib
 {
     lockLibLoader();
     int ret = AddNeededLibInternal(maplib, local, bindnow, deepbind, needed, verneeded, box64, emu);
+    int saved_errno = errno;
     unlockLibLoader();
+    errno = saved_errno;
     return ret;
 }
 
