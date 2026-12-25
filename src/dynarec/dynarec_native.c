@@ -229,8 +229,11 @@ static kh_table64_t* khtable64 = NULL;
 
 void reset_dynarec_native_caches(void)
 {
-    khnextset = NULL;
-    khjumpaddr = NULL;
+    /* The workspace maps are allocated from box64's custom memory manager,
+     * which has already been torn down together with the box64 context before
+     * this reset runs. Drop the stale pointers without free()/kh_destroy(). */
+    runtime_workspace.nextset = NULL;
+    runtime_workspace.jumpaddr = NULL;
     khtable64 = NULL;
 }
 

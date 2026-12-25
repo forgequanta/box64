@@ -1312,7 +1312,7 @@ typedef struct weft_saved_emu {
     fpu_ll_t fpu_ll[8];
     uint64_t fpu_tags;
     uintptr_t old_ip;
-    int dummy1;
+    uint32_t fpu_ip;
     uint64_t scratch[N_SCRATCH];
     // Segments and TLS.  tls_data_base is captured before the nested call so
     // restore can detect and migrate outer FS/GS bases when an inner TLS
@@ -1390,7 +1390,7 @@ static void weft_emu_state_save(const x64emu_t* emu, weft_saved_emu_t* s)
     memcpy(s->fpu_ll, emu->fpu_ll, sizeof(s->fpu_ll));
     s->fpu_tags = emu->fpu_tags;
     s->old_ip = emu->old_ip;
-    s->dummy1 = emu->dummy1;
+    s->fpu_ip = emu->fpu_ip;
     memcpy(s->scratch, emu->scratch, sizeof(s->scratch));
     memcpy(s->segs, emu->segs, sizeof(s->segs));
     s->dummy_seg6 = emu->dummy_seg6;
@@ -1503,7 +1503,7 @@ static void weft_emu_state_restore(x64emu_t* emu, const weft_saved_emu_t* s,
                        (int)emu->deferred_signal_processing);
         }
 #endif
-        emu->dummy1 = s->dummy1;
+        emu->fpu_ip = s->fpu_ip;
         memcpy(emu->scratch, s->scratch, sizeof(s->scratch));
         emu->fork = s->fork;
         emu->exit = s->exit;
