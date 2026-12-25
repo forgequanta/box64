@@ -100,6 +100,7 @@ const char* box64_wine_guest_name = NULL;
  * configured box64env/library paths, so core initialize must not re-read
  * host BOX64_* environment variables or rc files. */
 int box64_weft_embedded_exec = 0;
+uint32_t box64_weft_host_pid = 0;
 const char* box64_weft_exec_argv0 = NULL;
 char* const* box64_weft_exec_envp = NULL;
 const void* box64_weft_exec_auxv = NULL;

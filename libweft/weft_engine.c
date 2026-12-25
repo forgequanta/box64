@@ -53,6 +53,7 @@
 extern char** environ;
 extern int box64_quit;
 extern const char* box64_guest_name;
+extern uint32_t box64_weft_host_pid;
 extern void init_guestalloc(void);
 #ifndef STATICBUILD
 extern void guest_alloc_fini(void);
@@ -130,6 +131,8 @@ struct weft_engine {
     box64env_t saved_box64env;
     int saved_box64env_valid;
     int saved_exit_policy;
+    uint32_t saved_host_pid;
+    int saved_host_pid_valid;
     weft_callback_entry_t* callbacks;
     weft_engine_callback_dispatch_fn callback_dispatch;
     void* callback_dispatch_user;
@@ -629,6 +632,9 @@ int weft_engine_init(const weft_engine_config* cfg, weft_engine** out)
     e->saved_box64env = box64env;
     e->saved_box64env_valid = 1;
     e->saved_exit_policy = weft_box64_get_exit_policy();
+    e->saved_host_pid = box64_weft_host_pid;
+    e->saved_host_pid_valid = 1;
+    box64_weft_host_pid = (uint32_t)getpid();
     weft_box64_set_exit_policy((int)c.exit_policy);
     e->saved_ftrace = ftrace;
     e->saved_ftrace_name = ftrace_name;
@@ -799,6 +805,10 @@ fail:
         box64env = e->saved_box64env;
         e->saved_box64env_valid = 0;
     }
+    if (e->saved_host_pid_valid) {
+        box64_weft_host_pid = e->saved_host_pid;
+        e->saved_host_pid_valid = 0;
+    }
     weft_box64_set_exit_policy(e->saved_exit_policy);
     box64_quit = 0;
     box64_guest_name = NULL;
@@ -879,6 +889,10 @@ static int weft_engine_cleanup_internal(weft_engine* e)
     if (e->saved_box64env_valid) {
         box64env = e->saved_box64env;
         e->saved_box64env_valid = 0;
+    }
+    if (e->saved_host_pid_valid) {
+        box64_weft_host_pid = e->saved_host_pid;
+        e->saved_host_pid_valid = 0;
     }
     weft_box64_set_exit_policy(e->saved_exit_policy);
     g_active_engine = NULL;
@@ -969,6 +983,7 @@ int weft_engine_exec_main(const weft_engine_config* cfg,
 
     box64env_t saved_env = box64env;
     int saved_exit_policy = weft_box64_get_exit_policy();
+    uint32_t saved_host_pid = box64_weft_host_pid;
     const char* saved_guest_name = box64_guest_name;
     int saved_embedded = box64_weft_embedded_exec;
     const char* saved_argv0 = box64_weft_exec_argv0;
@@ -995,6 +1010,7 @@ int weft_engine_exec_main(const weft_engine_config* cfg,
     if (!box64_pagesize)
         box64_pagesize = 4096;
     box64_weft_embedded_exec = 1;
+    box64_weft_host_pid = c.host_pid ? c.host_pid : (uint32_t)getpid();
     box64_weft_exec_argv0 = guest_argv0;
     box64_weft_exec_envp = envp;
     box64_weft_exec_auxv = auxv;
@@ -1028,6 +1044,7 @@ int weft_engine_exec_main(const weft_engine_config* cfg,
         weft_box64_set_exit_policy(saved_exit_policy);
         box64_guest_name = saved_guest_name;
         box64_weft_embedded_exec = saved_embedded;
+        box64_weft_host_pid = saved_host_pid;
         box64_weft_exec_argv0 = saved_argv0;
         box64_weft_exec_envp = saved_envp_override;
         box64_weft_exec_auxv = saved_auxv;

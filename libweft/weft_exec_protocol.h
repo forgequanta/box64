@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define WEFT_EXEC_PROTO_MAGIC 0x57454658u /* "WEFX" */
-#define WEFT_EXEC_PROTO_VERSION 1u
+#define WEFT_EXEC_PROTO_VERSION 2u
 #define WEFT_EXEC_PROTO_MAX (1024u * 1024u)
 
 #define WEFT_EXEC_FLAG_DYNAREC 1u
@@ -22,6 +22,10 @@ typedef struct weft_exec_proto_header {
     uint32_t argv0_len;
     uint32_t argc;
     uint32_t envc;
+    /* Root embedded host process ID owning the lifetime of guest helpers.
+     * weft-exec binds every helper to this process: when the host process
+     * exits, a parent-death watchdog terminates the helper. */
+    uint32_t host_pid;
 } weft_exec_proto_header_t;
 
 typedef struct weft_exec_proto_status {

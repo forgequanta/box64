@@ -3545,6 +3545,7 @@ static char** spawn_env_with_arg0(char* const envp[], const char* name, const ch
 }
 
 extern int box64_weft_embedded_exec;
+extern uint32_t box64_weft_host_pid;
 
 /* ------------------------------------------------------------------------- */
 /* Embedded Weft guest exec (private structured config + weft-exec helper)   */
@@ -3552,6 +3553,14 @@ extern int box64_weft_embedded_exec;
 
 #define WEFT_EM_X86_64 62
 #define WEFT_EM_LOONGARCH 258
+
+static uint32_t weft_gexec_host_pid(void)
+{
+    uint32_t pid = __atomic_load_n(&box64_weft_host_pid, __ATOMIC_RELAXED);
+    if (pid == 0)
+        pid = (uint32_t)getpid();
+    return pid;
+}
 
 static int weft_gexec_is_embedded(x64emu_t* emu)
 {
@@ -3670,6 +3679,7 @@ static int weft_gexec_build_payload(const char* target, const char* argv0,
                                     char* const argv[], char* const envp[],
                                     const char* libpaths, uint32_t flags,
                                     size_t guest_stack_size,
+                                    uint32_t host_pid,
                                     weft_gexec_buf_t* out)
 {
     weft_exec_proto_header_t h;
@@ -3677,6 +3687,7 @@ static int weft_gexec_build_payload(const char* target, const char* argv0,
     h.magic = WEFT_EXEC_PROTO_MAGIC;
     h.version = WEFT_EXEC_PROTO_VERSION;
     h.flags = flags;
+    h.host_pid = host_pid;
     h.guest_stack_size = (guest_stack_size <= 0xffffffffULL)
                              ? (uint32_t)guest_stack_size
                              : 0;
@@ -4444,7 +4455,8 @@ static int weft_gexec_spawn_guest(x64emu_t* emu, const char* target,
         guest_stack_size = my_context->stacksz;
     weft_gexec_buf_t buf;
     if (weft_gexec_build_payload(target, argv0, argv, envp, libpaths, flags,
-                                 guest_stack_size, &buf) != 0) {
+                                 guest_stack_size, weft_gexec_host_pid(),
+                                 &buf) != 0) {
         free(helper);
         free(libpaths);
         return -1;
